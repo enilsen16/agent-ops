@@ -1,0 +1,66 @@
+mod common;
+use common::*;
+
+use agent_ops::convert::{logs_to_events, metrics_to_points};
+use agent_ops::dashboard::{builtin, parse};
+use agent_ops::net::{ensure_loopback, host_allowed};
+use agent_ops::query::{open_reader, run, QueryOpts};
+use agent_ops::store::{Batch, Store};
+use opentelemetry_proto::tonic::metrics::v1::AggregationTemporality;
+
+#[test]
+fn every_builtin_panel_query_runs_against_real_schema() {
+    let path = temp_db("dash");
+    let mut st = Store::open(&path).unwrap();
+    let now = 1_800_000_000_000i64;
+    let mut recs = Vec::new();
+    for k in 0..200 {
+        let ts = now - k * 30_000;
+        recs.push(cc_api_request(ts, &format!("s{}", k % 5), if k % 2 == 0 { "opus" } else { "sonnet" }, 100, 500, 4000, 0.02, 900.0 + k as f64 * 10.0));
+        recs.push(cc_tool_result(ts, &format!("s{}", k % 5), "Bash", k % 7 != 0, 40.0));
+    }
+    let req = metrics("claude-code", vec![sum_metric("claude_code.lines_of_code.count", AggregationTemporality::Delta,
+        vec![sum_point(now, now - 60_000, 12.0, vec![s("session.id", "s1"), s("type", "added")])])]);
+    st.write(Batch { events: logs_to_events(&logs("claude-code", recs), 0), points: metrics_to_points(&req).0, ..Default::default() }).unwrap();
+
+    let c = open_reader(&path).unwrap();
+    let dashes = builtin();
+    assert!(!dashes.is_empty());
+    for d in &dashes {
+        assert!(!d.panels.is_empty(), "{} has panels", d.id);
+        for p in &d.panels {
+            let opts = QueryOpts { from_ms: Some(now - 6 * 3_600_000), to_ms: Some(now), bucket_ms: Some(60_000), ..Default::default() };
+            let r = run(&c, &p.sql, &opts).unwrap_or_else(|e| panic!("{} / {}: {e}", d.id, p.title));
+            assert!(!r.rows.is_empty(), "{} / {} returned no rows on seeded data", d.id, p.title);
+        }
+    }
+}
+
+#[test]
+fn dashboard_yaml_rejects_unknown_panel_type() {
+    let y = "title: T\npanels:\n  - title: x\n    type: pie3d\n    sql: SELECT 1\n";
+    assert!(parse("t", y).is_err());
+    let ok = "title: T\npanels:\n  - title: x\n    type: stat\n    sql: SELECT 1\n";
+    let d = parse("t", ok).unwrap();
+    assert_eq!(d.panels[0].w, 3, "default width");
+}
+
+#[test]
+fn only_loopback_binds_unless_allowed() {
+    assert!(ensure_loopback("127.0.0.1:4318".parse().unwrap(), false).is_ok());
+    assert!(ensure_loopback("[::1]:4318".parse().unwrap(), false).is_ok());
+    assert!(ensure_loopback("0.0.0.0:4318".parse().unwrap(), false).is_err());
+    assert!(ensure_loopback("192.168.1.5:4318".parse().unwrap(), false).is_err());
+    assert!(ensure_loopback("0.0.0.0:4318".parse().unwrap(), true).is_ok());
+}
+
+#[test]
+fn host_header_guard_blocks_dns_rebinding() {
+    assert!(host_allowed("localhost:4319"));
+    assert!(host_allowed("127.0.0.1:4319"));
+    assert!(host_allowed("[::1]:4319"));
+    assert!(host_allowed("localhost"));
+    assert!(!host_allowed("evil.example.com:4319"));
+    assert!(!host_allowed("localhost.evil.com"));
+    assert!(!host_allowed(""));
+}

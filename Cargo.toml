@@ -1,0 +1,24 @@
+[package]
+name = "agent-ops"
+version = "0.1.0"
+edition = "2021"
+description = "Local-only OpenTelemetry store and dashboards for coding agents, backed by SQLite"
+license = "Apache-2.0"
+default-run = "agent-ops"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query"] }
+tonic = "0.14"
+prost = "0.14"
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs", "metrics", "trace"] }
+rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
