@@ -1,0 +1,151 @@
+use agent_ops::query::{open_reader, parse_duration_ms, run, QueryOpts};
+use agent_ops::server::{serve, Config};
+use agent_ops::store::{Retention, Store};
+use std::path::PathBuf;
+use std::time::Duration;
+
+const USAGE: &str = "agent-ops: local OpenTelemetry store and dashboards for coding agents
+
+USAGE:
+  agent-ops serve  [--db PATH] [--grpc ADDR] [--http ADDR] [--ui ADDR] [--allow-remote]
+                   [--raw-days N] [--minute-days N] [--hour-days N] [--dashboards DIR]
+  agent-ops sql    [--db PATH] [--since 6h] [--max-rows N] [--timeout-s N] \"SELECT ...\"
+  agent-ops schema [--db PATH]
+  agent-ops prune  [--db PATH] [--raw-days N] [--minute-days N] [--hour-days N]
+  agent-ops env    [--grpc ADDR]     print the OTEL_* exports for Claude Code
+
+Defaults: --db $AGENT_OPS_DB or ~/.local/share/agent-ops/agent-ops.db,
+          --grpc 127.0.0.1:4317, --http 127.0.0.1:4318, --ui 127.0.0.1:4319,
+          --dashboards ~/.config/agent-ops/dashboards
+SQL params: :from and :to (epoch ms, from --since) and :bucket (ms, default 60000).";
+
+struct Args {
+    rest: Vec<String>,
+}
+
+impl Args {
+    fn flag(&mut self, name: &str) -> bool {
+        if let Some(i) = self.rest.iter().position(|a| a == name) {
+            self.rest.remove(i);
+            true
+        } else {
+            false
+        }
+    }
+    fn opt(&mut self, name: &str) -> Option<String> {
+        let i = self.rest.iter().position(|a| a == name)?;
+        if i + 1 >= self.rest.len() {
+            die(&format!("{name} needs a value"));
+        }
+        self.rest.remove(i);
+        Some(self.rest.remove(i))
+    }
+    fn num(&mut self, name: &str, default: i64) -> i64 {
+        self.opt(name).map(|v| v.parse().unwrap_or_else(|_| die(&format!("{name}: not a number")))).unwrap_or(default)
+    }
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("agent-ops: {msg}");
+    std::process::exit(2)
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn db_path(a: &mut Args) -> PathBuf {
+    a.opt("--db")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("AGENT_OPS_DB").map(PathBuf::from))
+        .unwrap_or_else(|| home().join(".local/share/agent-ops/agent-ops.db"))
+}
+
+fn retention(a: &mut Args) -> Retention {
+    let d = Retention::default();
+    Retention { raw_days: a.num("--raw-days", d.raw_days), minute_days: a.num("--minute-days", d.minute_days), hour_days: a.num("--hour-days", d.hour_days) }
+}
+
+fn addr(a: &mut Args, name: &str, default: &str) -> std::net::SocketAddr {
+    let v = a.opt(name).unwrap_or_else(|| default.to_string());
+    v.parse().unwrap_or_else(|_| die(&format!("{name}: bad address {v}")))
+}
+
+fn main() {
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() || argv[0] == "-h" || argv[0] == "--help" {
+        println!("{USAGE}");
+        return;
+    }
+    let cmd = argv.remove(0);
+    let mut a = Args { rest: argv };
+    match cmd.as_str() {
+        "serve" => {
+            let cfg = Config {
+                db_path: db_path(&mut a),
+                grpc_addr: addr(&mut a, "--grpc", "127.0.0.1:4317"),
+                http_addr: addr(&mut a, "--http", "127.0.0.1:4318"),
+                ui_addr: addr(&mut a, "--ui", "127.0.0.1:4319"),
+                allow_remote: a.flag("--allow-remote"),
+                retention: retention(&mut a),
+                flush_interval: Duration::from_millis(a.num("--flush-ms", 2_000) as u64),
+                dashboards_dir: Some(a.opt("--dashboards").map(PathBuf::from).unwrap_or_else(|| home().join(".config/agent-ops/dashboards"))),
+            };
+            if let Some(x) = a.rest.first() {
+                die(&format!("unknown argument {x}"));
+            }
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
+            if let Err(e) = rt.block_on(serve(cfg)) {
+                die(&e.to_string());
+            }
+        }
+        "sql" => {
+            let path = db_path(&mut a);
+            let since = a.opt("--since").map(|s| parse_duration_ms(&s).unwrap_or_else(|| die("--since: use e.g. 90m, 6h, 7d")));
+            let max_rows = a.num("--max-rows", 1_000) as usize;
+            let timeout = Duration::from_secs(a.num("--timeout-s", 30) as u64);
+            let bucket = a.num("--bucket-ms", 60_000);
+            let sql = match a.rest.as_slice() {
+                [s] => s.clone(),
+                [] => die("sql: missing query"),
+                _ => die("sql: pass the query as one quoted argument"),
+            };
+            let now = agent_ops::now_ms();
+            let opts = QueryOpts { max_rows, timeout, from_ms: since.map(|s| now - s), to_ms: Some(now), bucket_ms: Some(bucket) };
+            let conn = open_reader(&path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+            match run(&conn, &sql, &opts) {
+                Ok(r) => println!("{}", serde_json::to_string(&r).expect("serialize")),
+                Err(e) => die(&e.to_string()),
+            }
+        }
+        "schema" => {
+            let path = db_path(&mut a);
+            let conn = open_reader(&path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+            let sql = "SELECT m.name AS object, m.type, p.name AS column, p.type AS column_type
+                       FROM sqlite_schema m JOIN pragma_table_info(m.name) p
+                       WHERE m.type IN ('table','view') AND m.name NOT LIKE 'sqlite_%' ORDER BY m.name, p.cid";
+            match run(&conn, sql, &QueryOpts::default()) {
+                Ok(r) => println!("{}", serde_json::to_string(&r).expect("serialize")),
+                Err(e) => die(&e.to_string()),
+            }
+        }
+        "prune" => {
+            let path = db_path(&mut a);
+            let r = retention(&mut a);
+            let mut st = Store::open(&path).unwrap_or_else(|e| die(&e.to_string()));
+            match st.prune(agent_ops::now_ms(), &r) {
+                Ok(s) => println!("{s:?}"),
+                Err(e) => die(&e.to_string()),
+            }
+        }
+        "env" => {
+            let g = addr(&mut a, "--grpc", "127.0.0.1:4317");
+            println!(
+                "export CLAUDE_CODE_ENABLE_TELEMETRY=1\nexport OTEL_METRICS_EXPORTER=otlp\nexport OTEL_LOGS_EXPORTER=otlp\n\
+                 export OTEL_EXPORTER_OTLP_PROTOCOL=grpc\nexport OTEL_EXPORTER_OTLP_ENDPOINT=http://{g}\n\
+                 export OTEL_METRIC_EXPORT_INTERVAL=10000\nexport OTEL_LOGS_EXPORT_INTERVAL=5000"
+            );
+        }
+        other => die(&format!("unknown command {other}\n\n{USAGE}")),
+    }
+}

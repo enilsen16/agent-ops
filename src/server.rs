@@ -1,0 +1,386 @@
+//! OTLP receivers (gRPC and HTTP/protobuf), the single writer thread, and the dashboard/SQL API.
+
+use crate::convert::{logs_to_events, metrics_to_points, traces_to_spans};
+use crate::dashboard::{load_all, Dashboard};
+use crate::net::{ensure_loopback, host_allowed};
+use crate::query::{open_reader, run, QueryOpts};
+use crate::store::{Batch, Retention, Store};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path as AxPath, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{LogsService, LogsServiceServer};
+use opentelemetry_proto::tonic::collector::logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse};
+use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::{MetricsService, MetricsServiceServer};
+use opentelemetry_proto::tonic::collector::metrics::v1::{ExportMetricsServiceRequest, ExportMetricsServiceResponse};
+use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::{TraceService, TraceServiceServer};
+use opentelemetry_proto::tonic::collector::trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse};
+use prost::Message;
+use serde::Deserialize;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+
+const MAX_BODY: usize = 8 * 1024 * 1024;
+const CHANNEL_BATCHES: usize = 512;
+const FLUSH_ROWS: usize = 5_000;
+const PRUNE_EVERY: Duration = Duration::from_secs(3_600);
+const READERS: usize = 2;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub db_path: PathBuf,
+    pub grpc_addr: SocketAddr,
+    pub http_addr: SocketAddr,
+    pub ui_addr: SocketAddr,
+    pub allow_remote: bool,
+    pub retention: Retention,
+    pub flush_interval: Duration,
+    pub dashboards_dir: Option<PathBuf>,
+}
+
+#[derive(Default)]
+pub struct Counters {
+    pub events: AtomicU64,
+    pub points: AtomicU64,
+    pub spans: AtomicU64,
+    pub skipped_points: AtomicU64,
+    pub rejected_batches: AtomicU64,
+    pub written_rows: AtomicU64,
+    pub write_errors: AtomicU64,
+    pub queries: AtomicU64,
+}
+
+#[derive(Clone)]
+struct App {
+    tx: SyncSender<Batch>,
+    cfg: Arc<Config>,
+    counters: Arc<Counters>,
+    readers: Arc<Semaphore>,
+    started: Instant,
+}
+
+impl App {
+    /// Never blocks the receiver: when the writer falls behind, the exporter is told to retry.
+    fn submit(&self, b: Batch) -> bool {
+        let (e, p, s) = (b.events.len() as u64, b.points.len() as u64, b.spans.len() as u64);
+        if b.rows() == 0 {
+            return true;
+        }
+        match self.tx.try_send(b) {
+            Ok(()) => {
+                self.counters.events.fetch_add(e, Ordering::Relaxed);
+                self.counters.points.fetch_add(p, Ordering::Relaxed);
+                self.counters.spans.fetch_add(s, Ordering::Relaxed);
+                true
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.counters.rejected_batches.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn logs(&self, r: &ExportLogsServiceRequest) -> bool {
+        self.submit(Batch { events: logs_to_events(r, crate::now_ms()), ..Default::default() })
+    }
+    fn metrics(&self, r: &ExportMetricsServiceRequest) -> bool {
+        let (points, skipped) = metrics_to_points(r);
+        self.counters.skipped_points.fetch_add(skipped as u64, Ordering::Relaxed);
+        self.submit(Batch { points, ..Default::default() })
+    }
+    fn traces(&self, r: &ExportTraceServiceRequest) -> bool {
+        self.submit(Batch { spans: traces_to_spans(r), ..Default::default() })
+    }
+}
+
+fn writer_loop(mut store: Store, rx: Receiver<Batch>, cfg: Arc<Config>, counters: Arc<Counters>) {
+    let mut pending = Batch::default();
+    let mut last_flush = Instant::now();
+    let mut last_prune = Instant::now() - PRUNE_EVERY;
+    let flush = |pending: &mut Batch, store: &mut Store| {
+        if pending.rows() == 0 {
+            return;
+        }
+        match store.write(std::mem::take(pending)) {
+            Ok(n) => {
+                counters.written_rows.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            Err(e) => {
+                counters.write_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!("agent-ops: write failed: {e}");
+            }
+        }
+    };
+    loop {
+        let wait = cfg.flush_interval.saturating_sub(last_flush.elapsed());
+        match rx.recv_timeout(wait) {
+            Ok(b) => pending.append(b),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                flush(&mut pending, &mut store);
+                return;
+            }
+        }
+        if pending.rows() >= FLUSH_ROWS || last_flush.elapsed() >= cfg.flush_interval {
+            flush(&mut pending, &mut store);
+            last_flush = Instant::now();
+        }
+        if last_prune.elapsed() >= PRUNE_EVERY {
+            match store.prune(crate::now_ms(), &cfg.retention) {
+                Ok(s) if s.events + s.metric_points + s.spans + s.minute_rows + s.hour_rows > 0 => {
+                    eprintln!("agent-ops: pruned {s:?}")
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("agent-ops: prune failed: {e}"),
+            }
+            last_prune = Instant::now();
+        }
+    }
+}
+
+struct Grpc(App);
+
+#[tonic::async_trait]
+impl LogsService for Grpc {
+    async fn export(&self, r: tonic::Request<ExportLogsServiceRequest>) -> Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> {
+        if self.0.logs(r.get_ref()) {
+            Ok(tonic::Response::new(ExportLogsServiceResponse { partial_success: None }))
+        } else {
+            Err(tonic::Status::unavailable("writer busy, retry"))
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl MetricsService for Grpc {
+    async fn export(&self, r: tonic::Request<ExportMetricsServiceRequest>) -> Result<tonic::Response<ExportMetricsServiceResponse>, tonic::Status> {
+        if self.0.metrics(r.get_ref()) {
+            Ok(tonic::Response::new(ExportMetricsServiceResponse { partial_success: None }))
+        } else {
+            Err(tonic::Status::unavailable("writer busy, retry"))
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl TraceService for Grpc {
+    async fn export(&self, r: tonic::Request<ExportTraceServiceRequest>) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
+        if self.0.traces(r.get_ref()) {
+            Ok(tonic::Response::new(ExportTraceServiceResponse { partial_success: None }))
+        } else {
+            Err(tonic::Status::unavailable("writer busy, retry"))
+        }
+    }
+}
+
+fn is_protobuf(h: &HeaderMap) -> bool {
+    h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|v| v.starts_with("application/x-protobuf")).unwrap_or(false)
+}
+
+fn otlp_reply(ok: bool) -> Response {
+    if ok {
+        (StatusCode::OK, [(header::CONTENT_TYPE, "application/x-protobuf")], Vec::<u8>::new()).into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "2")], "writer busy").into_response()
+    }
+}
+
+async fn http_ingest<M: Message + Default>(a: &App, h: &HeaderMap, body: Bytes, f: impl Fn(&App, &M) -> bool) -> Response {
+    if !is_protobuf(h) {
+        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "only application/x-protobuf is supported").into_response();
+    }
+    match M::decode(body) {
+        Ok(req) => otlp_reply(f(a, &req)),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn v1_logs(State(a): State<App>, h: HeaderMap, body: Bytes) -> Response {
+    http_ingest::<ExportLogsServiceRequest>(&a, &h, body, App::logs).await
+}
+async fn v1_metrics(State(a): State<App>, h: HeaderMap, body: Bytes) -> Response {
+    http_ingest::<ExportMetricsServiceRequest>(&a, &h, body, App::metrics).await
+}
+async fn v1_traces(State(a): State<App>, h: HeaderMap, body: Bytes) -> Response {
+    http_ingest::<ExportTraceServiceRequest>(&a, &h, body, App::traces).await
+}
+
+async fn guard_host(req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().authority().map(|a| a.to_string()))
+        .unwrap_or_default();
+    if host_allowed(&host) {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, "host not allowed").into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct QueryBody {
+    sql: String,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    bucket_ms: Option<i64>,
+    max_rows: Option<usize>,
+}
+
+async fn api_query(State(a): State<App>, Json(q): Json<QueryBody>) -> Response {
+    let Ok(_permit) = a.readers.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    a.counters.queries.fetch_add(1, Ordering::Relaxed);
+    let path = a.cfg.db_path.clone();
+    let opts = QueryOpts {
+        max_rows: q.max_rows.unwrap_or(5_000).min(50_000),
+        timeout: Duration::from_secs(5),
+        from_ms: q.from_ms,
+        to_ms: q.to_ms,
+        bucket_ms: q.bucket_ms,
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = open_reader(&path).map_err(|e| e.to_string())?;
+        run(&conn, &q.sql, &opts).map_err(|e| e.to_string())
+    })
+    .await;
+    match res {
+        Ok(Ok(r)) => Json(r).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+fn dashboards(a: &App) -> Vec<Dashboard> {
+    let (d, errs) = load_all(a.cfg.dashboards_dir.as_deref());
+    for e in errs {
+        eprintln!("agent-ops: dashboard skipped: {e}");
+    }
+    d
+}
+
+async fn api_dashboards(State(a): State<App>) -> Response {
+    let list: Vec<_> = dashboards(&a).into_iter().map(|d| serde_json::json!({ "id": d.id, "title": d.title })).collect();
+    Json(list).into_response()
+}
+
+async fn api_dashboard(State(a): State<App>, AxPath(id): AxPath<String>) -> Response {
+    match dashboards(&a).into_iter().find(|d| d.id == id) {
+        Some(d) => Json(d).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn api_stats(State(a): State<App>) -> Response {
+    let c = &a.counters;
+    let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let wal = a.cfg.db_path.with_extension("db-wal");
+    Json(serde_json::json!({
+        "pid": std::process::id(),
+        "uptime_s": a.started.elapsed().as_secs(),
+        "db_path": a.cfg.db_path,
+        "db_bytes": size(&a.cfg.db_path),
+        "wal_bytes": size(&wal),
+        "received": { "events": c.events.load(Ordering::Relaxed), "points": c.points.load(Ordering::Relaxed), "spans": c.spans.load(Ordering::Relaxed) },
+        "skipped_points": c.skipped_points.load(Ordering::Relaxed),
+        "rejected_batches": c.rejected_batches.load(Ordering::Relaxed),
+        "written_rows": c.written_rows.load(Ordering::Relaxed),
+        "write_errors": c.write_errors.load(Ordering::Relaxed),
+        "queries": c.queries.load(Ordering::Relaxed),
+    }))
+    .into_response()
+}
+
+const INDEX_HTML: &str = include_str!("../assets/index.html");
+const ECHARTS_JS: &[u8] = include_bytes!("../assets/echarts.min.js");
+
+async fn index() -> Response {
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], INDEX_HTML).into_response()
+}
+async fn echarts() -> Response {
+    ([(header::CONTENT_TYPE, "application/javascript"), (header::CACHE_CONTROL, "public, max-age=86400")], ECHARTS_JS).into_response()
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! { _ = ctrl_c => {}, _ = term.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = ctrl_c.await;
+}
+
+pub async fn serve(cfg: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for a in [cfg.grpc_addr, cfg.http_addr, cfg.ui_addr] {
+        ensure_loopback(a, cfg.allow_remote)?;
+    }
+    let store = Store::open(&cfg.db_path)?;
+    let cfg = Arc::new(cfg);
+    let counters = Arc::new(Counters::default());
+    let (tx, rx) = sync_channel::<Batch>(CHANNEL_BATCHES);
+    let writer = {
+        let (cfg, counters) = (cfg.clone(), counters.clone());
+        std::thread::Builder::new().name("agent-ops-writer".into()).spawn(move || writer_loop(store, rx, cfg, counters))?
+    };
+    let app = App { tx, cfg: cfg.clone(), counters, readers: Arc::new(Semaphore::new(READERS)), started: Instant::now() };
+
+    let otlp_http = Router::new()
+        .route("/v1/logs", post(v1_logs))
+        .route("/v1/metrics", post(v1_metrics))
+        .route("/v1/traces", post(v1_traces))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn(guard_host))
+        .with_state(app.clone());
+    let ui = Router::new()
+        .route("/", get(index))
+        .route("/assets/echarts.min.js", get(echarts))
+        .route("/api/query", post(api_query))
+        .route("/api/dashboards", get(api_dashboards))
+        .route("/api/dashboards/{id}", get(api_dashboard))
+        .route("/api/stats", get(api_stats))
+        .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(middleware::from_fn(guard_host))
+        .with_state(app.clone());
+
+    let http_l = tokio::net::TcpListener::bind(cfg.http_addr).await?;
+    let ui_l = tokio::net::TcpListener::bind(cfg.ui_addr).await?;
+    println!(
+        "agent-ops {}\n  OTLP gRPC : {}\n  OTLP HTTP : http://{}\n  dashboard : http://{}\n  database  : {}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.grpc_addr,
+        cfg.http_addr,
+        cfg.ui_addr,
+        cfg.db_path.display()
+    );
+
+    let grpc_app = app.clone();
+    let grpc = tonic::transport::Server::builder()
+        .add_service(LogsServiceServer::new(Grpc(grpc_app.clone())).max_decoding_message_size(MAX_BODY))
+        .add_service(MetricsServiceServer::new(Grpc(grpc_app.clone())).max_decoding_message_size(MAX_BODY))
+        .add_service(TraceServiceServer::new(Grpc(grpc_app)).max_decoding_message_size(MAX_BODY))
+        .serve_with_shutdown(cfg.grpc_addr, shutdown_signal());
+    let http = axum::serve(http_l, otlp_http).with_graceful_shutdown(shutdown_signal());
+    let ui = axum::serve(ui_l, ui).with_graceful_shutdown(shutdown_signal());
+
+    let (g, h, u) = tokio::join!(grpc, http, ui);
+    drop(app);
+    g?;
+    h?;
+    u?;
+    // Every sender is gone once the servers stop, so the writer flushes and exits.
+    let _ = writer.join();
+    Ok(())
+}

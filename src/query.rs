@@ -1,0 +1,155 @@
+//! Read-only SQL for dashboards and agents.
+
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, ErrorCode, OpenFlags};
+use serde::Serialize;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct QueryOpts {
+    pub max_rows: usize,
+    pub timeout: Duration,
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub bucket_ms: Option<i64>,
+}
+
+impl Default for QueryOpts {
+    fn default() -> Self {
+        QueryOpts { max_rows: 10_000, timeout: Duration::from_secs(5), from_ms: None, to_ms: None, bucket_ms: None }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug)]
+pub enum QueryError {
+    Denied(String),
+    Timeout,
+    Sql(String),
+}
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QueryError::Denied(m) => write!(f, "denied: {m}"),
+            QueryError::Timeout => write!(f, "query timed out"),
+            QueryError::Sql(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for QueryError {}
+
+impl From<rusqlite::Error> for QueryError {
+    fn from(e: rusqlite::Error) -> Self {
+        match &e {
+            rusqlite::Error::SqliteFailure(f, msg) if f.code == ErrorCode::AuthorizationForStatementDenied => {
+                QueryError::Denied(msg.clone().unwrap_or_else(|| "not authorized".into()))
+            }
+            rusqlite::Error::SqliteFailure(f, _) if f.code == ErrorCode::OperationInterrupted => QueryError::Timeout,
+            rusqlite::Error::SqliteFailure(f, msg) if f.code == ErrorCode::ReadOnly => {
+                QueryError::Denied(msg.clone().unwrap_or_else(|| "read-only".into()))
+            }
+            _ => QueryError::Sql(e.to_string()),
+        }
+    }
+}
+
+// These only read schema; their argument is a table or index name, never a new setting.
+const SCHEMA_PRAGMAS: [&str; 8] =
+    ["table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "function_list"];
+
+fn authorize(ctx: AuthContext<'_>) -> Authorization {
+    match ctx.action {
+        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => Authorization::Allow,
+        AuthAction::Function { function_name } if !function_name.eq_ignore_ascii_case("load_extension") => Authorization::Allow,
+        AuthAction::Pragma { pragma_name, .. } if SCHEMA_PRAGMAS.iter().any(|p| p.eq_ignore_ascii_case(pragma_name)) => {
+            Authorization::Allow
+        }
+        _ => Authorization::Deny,
+    }
+}
+
+/// Opens a connection that can only read. Readers are opened per request, so memory a query
+/// pulls in goes away with the connection.
+pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    // Not SQLITE_OPEN_READ_ONLY: a read-only handle cannot open a WAL database whose -shm file is
+    // gone. query_only and the authorizer stop writes instead.
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.execute_batch("PRAGMA query_only=1; PRAGMA busy_timeout=2000; PRAGMA mmap_size=0;")?;
+    conn.authorizer(Some(authorize));
+    Ok(conn)
+}
+
+fn to_json(v: ValueRef<'_>) -> serde_json::Value {
+    match v {
+        ValueRef::Null => serde_json::Value::Null,
+        ValueRef::Integer(i) => i.into(),
+        ValueRef::Real(f) => serde_json::Number::from_f64(f).map(serde_json::Value::Number).unwrap_or(serde_json::Value::Null),
+        ValueRef::Text(t) => serde_json::Value::String(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => serde_json::Value::String(format!("<{} bytes>", b.len())),
+    }
+}
+
+pub fn run(conn: &Connection, sql: &str, o: &QueryOpts) -> Result<QueryResult, QueryError> {
+    let started = Instant::now();
+    let deadline = started + o.timeout;
+    conn.progress_handler(2_000, Some(move || Instant::now() > deadline));
+    let out = run_inner(conn, sql, o, started);
+    conn.progress_handler(0, None::<fn() -> bool>);
+    out
+}
+
+fn run_inner(conn: &Connection, sql: &str, o: &QueryOpts, started: Instant) -> Result<QueryResult, QueryError> {
+    let mut st = conn.prepare(sql)?;
+    if !st.readonly() {
+        return Err(QueryError::Denied("statement writes".into()));
+    }
+    let defaults = [(":from", o.from_ms.unwrap_or(0)), (":to", o.to_ms.unwrap_or(i64::MAX)), (":bucket", o.bucket_ms.unwrap_or(60_000).max(1))];
+    for (name, val) in defaults {
+        if let Some(idx) = st.parameter_index(name)? {
+            st.raw_bind_parameter(idx, val)?;
+        }
+    }
+    let columns: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+    let n = columns.len();
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    let mut it = st.raw_query();
+    while let Some(row) = it.next()? {
+        if rows.len() >= o.max_rows {
+            truncated = true;
+            break;
+        }
+        let mut out = Vec::with_capacity(n);
+        for c in 0..n {
+            out.push(to_json(row.get_ref(c)?));
+        }
+        rows.push(out);
+    }
+    Ok(QueryResult { columns, rows, truncated, elapsed_ms: started.elapsed().as_millis() as u64 })
+}
+
+/// Parses "90s", "15m", "6h", "7d" into milliseconds.
+pub fn parse_duration_ms(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
+    let n: i64 = num.parse().ok()?;
+    let mult = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    Some(n * mult)
+}

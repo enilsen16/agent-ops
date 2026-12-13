@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-ops</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --bad:#f85149; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.4 ui-sans-serif, -apple-system, "SF Pro Text", sans-serif; }
+  header { display:flex; gap:12px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:2; flex-wrap:wrap; }
+  header h1 { font-size:14px; margin:0 8px 0 0; font-weight:600; }
+  select, button { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:4px 8px; font:inherit; }
+  #status { color:var(--muted); margin-left:auto; font-variant-numeric:tabular-nums; }
+  main { display:grid; grid-template-columns:repeat(12, 1fr); grid-auto-rows:150px; gap:12px; padding:16px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:flex; flex-direction:column; min-width:0; overflow:hidden; }
+  .panel h2 { font-size:12px; font-weight:500; color:var(--muted); margin:0 0 6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .body { flex:1; min-height:0; position:relative; }
+  .stat { font-size:34px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .err { color:var(--bad); font-size:12px; white-space:pre-wrap; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:3px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:500; position:sticky; top:0; background:var(--panel); }
+  td.num { text-align:right; }
+  .scroll { overflow:auto; height:100%; }
+  .sparks { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:6px 12px; overflow:auto; height:100%; }
+  .spark { font-size:11px; color:var(--muted); }
+  .spark svg { display:block; width:100%; height:28px; }
+  @media (max-width: 900px) { main { grid-template-columns:repeat(6, 1fr); } .panel { grid-column: span 6 !important; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>agent-ops</h1>
+  <select id="dash"></select>
+  <select id="range">
+    <option value="900000">15m</option><option value="3600000">1h</option><option value="21600000">6h</option>
+    <option value="86400000">24h</option><option value="604800000">7d</option><option value="2592000000">30d</option>
+  </select>
+  <button id="refresh">Refresh</button>
+  <span id="status"></span>
+</header>
+<main id="grid"></main>
+<script src="/assets/echarts.min.js"></script>
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const PALETTE = ["#58a6ff","#3fb950","#d29922","#bc8cff","#ff7b72","#39c5cf","#e3b341","#8b949e"];
+const BUCKETS = [60e3, 300e3, 900e3, 3600e3, 21600e3, 86400e3];
+const RANGE_MS = { "15m":900e3, "1h":3600e3, "6h":21600e3, "24h":86400e3, "7d":604800e3, "30d":2592000e3 };
+let dash = null, charts = new Map(), timer = null;
+
+function bucketFor(range) { return BUCKETS.find((b) => range / b <= 120) || BUCKETS[BUCKETS.length - 1]; }
+function fmt(v, unit) {
+  if (v === null || v === undefined) return "–";
+  if (typeof v !== "number") return String(v);
+  if (unit === "usd") return "$" + v.toFixed(v >= 100 ? 0 : 2);
+  if (unit === "percent") return v.toFixed(1) + "%";
+  if (unit === "ms") return v >= 1000 ? (v / 1000).toFixed(1) + "s" : Math.round(v) + "ms";
+  const a = Math.abs(v);
+  if (a >= 1e9) return (v / 1e9).toFixed(1) + "B";
+  if (a >= 1e6) return (v / 1e6).toFixed(1) + "M";
+  if (a >= 1e4) return (v / 1e3).toFixed(1) + "k";
+  return Number.isInteger(v) ? String(v) : v.toFixed(2);
+}
+
+async function query(sql, range) {
+  const to = Date.now();
+  const r = await fetch("/api/query", { method:"POST", headers:{ "content-type":"application/json" },
+    body: JSON.stringify({ sql, from_ms: to - range, to_ms: to, bucket_ms: bucketFor(range) }) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function chart(el, id) {
+  let c = charts.get(id);
+  if (!c || c.getDom() !== el) { c = echarts.init(el, null, { renderer: "svg" }); charts.set(id, c); }
+  return c;
+}
+
+const base = { backgroundColor: "transparent", color: PALETTE, textStyle: { color: "#e6edf3" },
+  grid: { left: 48, right: 12, top: 24, bottom: 24 }, tooltip: { trigger: "axis" } };
+const axis = { axisLine: { lineStyle: { color: "#30363d" } }, splitLine: { lineStyle: { color: "#21262d" } }, axisLabel: { color: "#8b949e" } };
+
+// Line/area input: (t, series, value) rows, or (t, col1, col2, ...) with one series per column.
+function timeSeries(res) {
+  const cols = res.columns, rows = res.rows;
+  const out = new Map();
+  if (cols.length === 3 && rows.some((r) => typeof r[1] === "string")) {
+    for (const [t, s, v] of rows) { const k = s || "(none)"; if (!out.has(k)) out.set(k, []); out.get(k).push([t, v]); }
+  } else {
+    for (let i = 1; i < cols.length; i++) out.set(cols[i], rows.map((r) => [r[0], r[i]]));
+  }
+  return out;
+}
+
+const render = {
+  stat(el, p, res) { el.innerHTML = `<div class="stat">${fmt(res.rows[0]?.[0], p.unit)}</div>`; },
+  gauge(el, p, res, id) {
+    const v = Number(res.rows[0]?.[0] || 0);
+    const max = p.max || Math.max(10, Math.pow(10, Math.ceil(Math.log10(v + 1))));
+    chart(el, id).setOption({ ...base, series: [{ type: "gauge", min: 0, max, radius: "95%", center: ["50%", "62%"],
+      startAngle: 200, endAngle: -20, progress: { show: true, width: 10 }, axisLine: { lineStyle: { width: 10, color: [[1, "#21262d"]] } },
+      axisTick: { show: false }, splitLine: { show: false }, axisLabel: { show: false }, pointer: { show: false },
+      detail: { valueAnimation: false, fontSize: 22, offsetCenter: [0, "10%"], color: "#e6edf3", formatter: (x) => fmt(x, p.unit) },
+      data: [{ value: v }] }] }, true);
+  },
+  line(el, p, res, id, area) {
+    const s = [...timeSeries(res)].map(([name, data]) => ({ name, type: "line", data, showSymbol: false, smooth: true,
+      stack: p.stack ? "all" : undefined, areaStyle: area ? { opacity: 0.25 } : undefined, lineStyle: { width: 1.5 } }));
+    chart(el, id).setOption({ ...base, legend: { show: s.length > 1, textStyle: { color: "#8b949e" }, top: 0, type: "scroll" },
+      xAxis: { type: "time", ...axis }, yAxis: { type: "value", ...axis, axisLabel: { color: "#8b949e", formatter: (x) => fmt(x, p.unit) } }, series: s }, true);
+  },
+  area(el, p, res, id) { render.line(el, p, res, id, true); },
+  bar(el, p, res, id) {
+    const labels = res.rows.map((r) => String(r[0]));
+    const s = res.columns.slice(1).map((name, i) => ({ name, type: "bar", data: res.rows.map((r) => r[i + 1]), stack: p.stack ? "all" : undefined }));
+    chart(el, id).setOption({ ...base, legend: { show: s.length > 1, textStyle: { color: "#8b949e" }, top: 0 },
+      xAxis: { type: "category", data: labels, ...axis }, yAxis: { type: "value", ...axis }, series: s }, true);
+  },
+  donut(el, p, res, id) {
+    chart(el, id).setOption({ ...base, tooltip: { trigger: "item", valueFormatter: (x) => fmt(x, p.unit) },
+      legend: { orient: "vertical", right: 0, top: "middle", textStyle: { color: "#8b949e" } },
+      series: [{ type: "pie", radius: ["50%", "75%"], center: ["35%", "50%"], label: { show: false },
+        data: res.rows.map((r) => ({ name: String(r[0]), value: r[1] })) }] }, true);
+  },
+  table(el, p, res) {
+    const head = res.columns.map((c) => `<th>${esc(c)}</th>`).join("");
+    const body = res.rows.map((r) => "<tr>" + r.map((v) => typeof v === "number" ? `<td class="num">${fmt(v)}</td>` : `<td>${esc(v ?? "")}</td>`).join("") + "</tr>").join("");
+    el.innerHTML = `<div class="scroll"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+  },
+  // (series, t, value) rows drawn as small inline SVG lines: much lighter than one chart per series.
+  sparklines(el, p, res) {
+    const by = new Map();
+    for (const [s, t, v] of res.rows) { if (!by.has(s)) by.set(s, []); by.get(s).push([t, Number(v) || 0]); }
+    const to = Date.now(), range = currentRange(), from = to - range;
+    const cells = [...by].map(([s, pts], i) => {
+      const max = Math.max(1, ...pts.map((x) => x[1]));
+      const line = pts.map(([t, v]) => `${(((t - from) / range) * 100).toFixed(2)},${(28 - (v / max) * 26).toFixed(2)}`).join(" ");
+      const last = pts[pts.length - 1]?.[1] ?? 0;
+      return `<div class="spark"><div>${esc(String(s).slice(0, 18))} · ${fmt(last)}</div>
+        <svg viewBox="0 0 100 28" preserveAspectRatio="none"><polyline fill="none" stroke="${PALETTE[i % PALETTE.length]}" stroke-width="1.2" vector-effect="non-scaling-stroke" points="${line}"/></svg></div>`;
+    });
+    el.innerHTML = `<div class="sparks">${cells.join("") || '<span class="spark">no sessions in range</span>'}</div>`;
+  },
+};
+
+function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c])); }
+function currentRange() { return Number($("#range").value); }
+
+function layout() {
+  for (const c of charts.values()) c.dispose();
+  charts.clear();
+  const grid = $("#grid");
+  grid.innerHTML = "";
+  dash.panels.forEach((p, i) => {
+    const d = document.createElement("section");
+    d.className = "panel";
+    d.style.gridColumn = `span ${p.w}`;
+    d.style.gridRow = `span ${p.h}`;
+    d.innerHTML = `<h2 title="${esc(p.sql)}">${esc(p.title)}</h2><div class="body" id="p${i}"></div>`;
+    grid.appendChild(d);
+  });
+}
+
+async function refresh() {
+  if (!dash || document.hidden) return;
+  const range = currentRange(), t0 = performance.now();
+  let failed = 0;
+  // Sequential on purpose: the server runs two readers, and panels are cheap rollup reads.
+  for (let i = 0; i < dash.panels.length; i++) {
+    const p = dash.panels[i], el = $("#p" + i);
+    try { render[p.type](el, p, await query(p.sql, range), "p" + i); }
+    catch (e) { failed++; charts.get("p" + i)?.dispose(); charts.delete("p" + i); el.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+  }
+  $("#status").textContent = `${new Date().toLocaleTimeString()} · ${Math.round(performance.now() - t0)} ms${failed ? ` · ${failed} failed` : ""}`;
+}
+
+function schedule() {
+  clearInterval(timer);
+  timer = setInterval(refresh, (dash?.refresh_s || 15) * 1000);
+}
+
+async function load(id) {
+  dash = await (await fetch("/api/dashboards/" + encodeURIComponent(id))).json();
+  if (RANGE_MS[dash.range]) $("#range").value = String(RANGE_MS[dash.range]);
+  try { localStorage.setItem("agent-ops.dash", id); } catch {}
+  layout(); schedule(); refresh();
+}
+
+(async () => {
+  const list = await (await fetch("/api/dashboards")).json();
+  $("#dash").innerHTML = list.map((d) => `<option value="${esc(d.id)}">${esc(d.title)}</option>`).join("");
+  let saved = null; try { saved = localStorage.getItem("agent-ops.dash"); } catch {}
+  const id = list.some((d) => d.id === saved) ? saved : list[0]?.id;
+  $("#dash").value = id;
+  $("#dash").onchange = (e) => load(e.target.value);
+  $("#range").onchange = refresh;
+  $("#refresh").onclick = refresh;
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+  window.addEventListener("resize", () => charts.forEach((c) => c.resize()));
+  if (id) load(id);
+})();
+</script>
+</body>
+</html>

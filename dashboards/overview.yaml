@@ -1,0 +1,139 @@
+# Built-in dashboard. Panels read the rollup tables, never raw events, so a refresh stays cheap.
+# :from and :to are the selected range in epoch ms; :bucket is the chart bucket width in ms.
+title: Agent overview
+refresh_s: 15
+range: 6h
+panels:
+  - title: Spend
+    type: stat
+    unit: usd
+    w: 2
+    sql: SELECT coalesce(sum(cost_usd), 0) AS value FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
+
+  - title: API requests
+    type: stat
+    w: 2
+    sql: SELECT coalesce(sum(requests), 0) AS value FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
+
+  - title: Active sessions (15 min)
+    type: stat
+    w: 2
+    sql: |
+      SELECT count(DISTINCT session_id) AS value FROM api_minute
+      WHERE bucket_ms > :to - 900000 AND session_id <> ''
+
+  - title: Output tokens/s (5 min)
+    type: gauge
+    w: 3
+    sql: SELECT coalesce(sum(output_tokens), 0) / 300.0 AS value FROM api_minute WHERE bucket_ms > :to - 300000
+
+  - title: Cache hit
+    type: gauge
+    unit: percent
+    max: 100
+    w: 3
+    sql: |
+      SELECT coalesce(100.0 * sum(cache_read_tokens)
+             / nullif(sum(input_tokens + cache_read_tokens + cache_creation_tokens), 0), 0) AS value
+      FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
+
+  - title: Output tokens by model
+    type: area
+    stack: true
+    w: 8
+    h: 2
+    sql: |
+      SELECT (bucket_ms / :bucket) * :bucket AS t, model AS series, sum(output_tokens) AS value
+      FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
+      GROUP BY t, series ORDER BY t
+
+  - title: Spend by model
+    type: donut
+    unit: usd
+    w: 4
+    h: 2
+    sql: |
+      SELECT CASE model WHEN '' THEN '(none)' ELSE model END AS label, round(sum(cost_usd), 4) AS value
+      FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
+      GROUP BY model ORDER BY value DESC
+
+  - title: Session throughput (output tokens)
+    type: sparklines
+    w: 6
+    h: 2
+    sql: |
+      SELECT session_id AS series, (bucket_ms / :bucket) * :bucket AS t, sum(output_tokens) AS value
+      FROM api_minute
+      WHERE bucket_ms BETWEEN :from AND :to AND session_id IN (
+        SELECT session_id FROM api_minute
+        WHERE bucket_ms BETWEEN :from AND :to AND session_id <> ''
+        GROUP BY session_id ORDER BY max(bucket_ms) DESC LIMIT 12)
+      GROUP BY series, t ORDER BY t
+
+  - title: Spend over time
+    type: line
+    unit: usd
+    w: 6
+    h: 2
+    sql: |
+      SELECT (bucket_ms / :bucket) * :bucket AS t, sum(cost_usd) AS spend
+      FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
+      GROUP BY t ORDER BY t
+
+  - title: API latency p50 / p95 by model (ms)
+    type: bar
+    w: 6
+    h: 2
+    sql: |
+      WITH h AS (
+        SELECT model, le_ms, sum(count) AS n FROM latency_minute
+        WHERE bucket_ms BETWEEN :from AND :to GROUP BY model, le_ms
+      ), c AS (
+        SELECT model, le_ms,
+               sum(n) OVER (PARTITION BY model ORDER BY le_ms) AS cum,
+               sum(n) OVER (PARTITION BY model) AS total
+        FROM h
+      )
+      SELECT CASE model WHEN '' THEN '(none)' ELSE model END AS label,
+             min(CASE WHEN cum >= 0.50 * total THEN le_ms END) AS p50_ms,
+             min(CASE WHEN cum >= 0.95 * total THEN le_ms END) AS p95_ms
+      FROM c GROUP BY model ORDER BY model
+
+  - title: Tool calls and failures
+    type: bar
+    w: 6
+    h: 2
+    sql: |
+      SELECT tool_name AS label, sum(calls) AS calls, sum(failures) AS failures
+      FROM tool_minute WHERE bucket_ms BETWEEN :from AND :to
+      GROUP BY tool_name ORDER BY calls DESC LIMIT 15
+
+  - title: Lines of code
+    type: bar
+    w: 3
+    h: 2
+    sql: |
+      SELECT CASE kind WHEN '' THEN '(none)' ELSE kind END AS label, sum(value) AS lines
+      FROM metric_minute
+      WHERE name = 'claude_code.lines_of_code.count' AND bucket_ms BETWEEN :from AND :to
+      GROUP BY kind
+
+  - title: Errors
+    type: stat
+    w: 3
+    sql: SELECT coalesce(sum(errors), 0) AS value FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
+
+  - title: Sessions
+    type: table
+    w: 12
+    h: 2
+    sql: |
+      SELECT session_id, service,
+             sum(requests) AS requests,
+             round(sum(cost_usd), 3) AS usd,
+             sum(output_tokens) AS output_tokens,
+             round(100.0 * sum(cache_read_tokens) / nullif(sum(input_tokens + cache_read_tokens + cache_creation_tokens), 0), 1) AS cache_hit_pct,
+             datetime(max(bucket_ms) / 1000, 'unixepoch', 'localtime') AS last_seen
+      FROM api_minute
+      WHERE bucket_ms BETWEEN :from AND :to AND session_id <> ''
+      GROUP BY session_id, service ORDER BY max(bucket_ms) DESC LIMIT 30

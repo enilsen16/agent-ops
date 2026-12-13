@@ -1,0 +1,285 @@
+//! OTLP protobuf requests to flat rows.
+
+use crate::model::{Event, RawPoint, Span, Temporality};
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
+use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point, AggregationTemporality, NumberDataPoint};
+use serde_json::{Map, Value};
+
+/// Long prompt or tool-input attributes are cut so one event cannot bloat memory or the database.
+pub const MAX_ATTR_CHARS: usize = 4096;
+
+const KNOWN_PREFIXES: [&str; 2] = ["claude_code.", "codex."];
+
+// Claude Code names first, then Codex aliases.
+const SESSION_KEYS: [&str; 2] = ["session.id", "conversation.id"];
+const MODEL_KEYS: [&str; 2] = ["model", "slug"];
+const INPUT_KEYS: [&str; 2] = ["input_tokens", "input_token_count"];
+const OUTPUT_KEYS: [&str; 2] = ["output_tokens", "output_token_count"];
+const CACHE_READ_KEYS: [&str; 2] = ["cache_read_tokens", "cached_token_count"];
+const CACHE_CREATE_KEYS: [&str; 1] = ["cache_creation_tokens"];
+const TOOL_KEYS: [&str; 1] = ["tool_name"];
+const SUCCESS_KEYS: [&str; 1] = ["success"];
+const DURATION_KEYS: [&str; 1] = ["duration_ms"];
+const COST_KEYS: [&str; 1] = ["cost_usd"];
+const DROP_KEYS: [&str; 2] = ["event.name", "service.name"];
+
+pub fn normalize_event_name(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return "unknown".into();
+    }
+    for p in KNOWN_PREFIXES {
+        if let Some(rest) = raw.strip_prefix(p) {
+            return rest.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+fn any_to_json(v: &AnyValue) -> Value {
+    match &v.value {
+        Some(any_value::Value::StringValue(s)) => Value::String(cap(s)),
+        Some(any_value::Value::BoolValue(b)) => Value::Bool(*b),
+        Some(any_value::Value::IntValue(i)) => Value::from(*i),
+        Some(any_value::Value::DoubleValue(d)) => serde_json::Number::from_f64(*d).map(Value::Number).unwrap_or(Value::Null),
+        Some(any_value::Value::ArrayValue(a)) => Value::Array(a.values.iter().map(any_to_json).collect()),
+        Some(any_value::Value::KvlistValue(kv)) => Value::Object(kvs_to_map(&kv.values)),
+        Some(any_value::Value::BytesValue(b)) => Value::String(format!("<{} bytes>", b.len())),
+        // Newer proto revisions add variants (for example string references); keep them visible but opaque.
+        #[allow(unreachable_patterns)]
+        Some(_) => Value::Null,
+        None => Value::Null,
+    }
+}
+
+fn cap(s: &str) -> String {
+    if s.chars().count() <= MAX_ATTR_CHARS {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(MAX_ATTR_CHARS).collect();
+    out.push_str("…[truncated]");
+    out
+}
+
+fn kvs_to_map(kvs: &[KeyValue]) -> Map<String, Value> {
+    let mut m = Map::new();
+    for kv in kvs {
+        m.insert(kv.key.clone(), kv.value.as_ref().map(any_to_json).unwrap_or(Value::Null));
+    }
+    m
+}
+
+fn take_str(m: &mut Map<String, Value>, keys: &[&str]) -> Option<String> {
+    let mut found = None;
+    for k in keys {
+        if let Some(v) = m.remove(*k) {
+            if found.is_none() {
+                found = match v {
+                    Value::String(s) if !s.is_empty() => Some(s),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                };
+            }
+        }
+    }
+    found
+}
+
+fn take_f64(m: &mut Map<String, Value>, keys: &[&str]) -> Option<f64> {
+    let mut found = None;
+    for k in keys {
+        if let Some(v) = m.remove(*k) {
+            if found.is_none() {
+                found = match v {
+                    Value::Number(n) => n.as_f64(),
+                    Value::String(s) => s.trim().parse::<f64>().ok(),
+                    _ => None,
+                };
+            }
+        }
+    }
+    found
+}
+
+fn take_i64(m: &mut Map<String, Value>, keys: &[&str]) -> Option<i64> {
+    take_f64(m, keys).map(|f| f.round() as i64)
+}
+
+fn take_bool(m: &mut Map<String, Value>, keys: &[&str]) -> Option<bool> {
+    let mut found = None;
+    for k in keys {
+        if let Some(v) = m.remove(*k) {
+            if found.is_none() {
+                found = match v {
+                    Value::Bool(b) => Some(b),
+                    Value::String(s) => match s.to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" => Some(true),
+                        "false" | "0" | "no" => Some(false),
+                        _ => None,
+                    },
+                    Value::Number(n) => n.as_i64().map(|i| i != 0),
+                    _ => None,
+                };
+            }
+        }
+    }
+    found
+}
+
+fn nanos_to_ms(n: u64) -> i64 {
+    (n / 1_000_000) as i64
+}
+
+fn service_of(resource_attrs: &Map<String, Value>) -> String {
+    resource_attrs.get("service.name").and_then(|v| v.as_str()).unwrap_or("unknown").to_string()
+}
+
+pub fn logs_to_events(req: &ExportLogsServiceRequest, now_ms: i64) -> Vec<Event> {
+    let mut out = Vec::new();
+    for rl in &req.resource_logs {
+        let res = rl.resource.as_ref().map(|r| kvs_to_map(&r.attributes)).unwrap_or_default();
+        let service = service_of(&res);
+        for sl in &rl.scope_logs {
+            for rec in &sl.log_records {
+                let mut attrs = res.clone();
+                for (k, v) in kvs_to_map(&rec.attributes) {
+                    attrs.insert(k, v);
+                }
+                let body_name = rec.body.as_ref().and_then(|b| match &b.value {
+                    Some(any_value::Value::StringValue(s)) => Some(s.clone()),
+                    _ => None,
+                });
+                let attr_name = attrs.get("event.name").and_then(|v| v.as_str()).map(str::to_string);
+                let raw_name = if !rec.event_name.is_empty() {
+                    rec.event_name.clone()
+                } else {
+                    attr_name.or(body_name).unwrap_or_default()
+                };
+                let ts_ms = if rec.time_unix_nano > 0 {
+                    nanos_to_ms(rec.time_unix_nano)
+                } else if rec.observed_time_unix_nano > 0 {
+                    nanos_to_ms(rec.observed_time_unix_nano)
+                } else {
+                    now_ms
+                };
+                let mut e = Event {
+                    ts_ms,
+                    service: service.clone(),
+                    event_name: normalize_event_name(&raw_name),
+                    session_id: take_str(&mut attrs, &SESSION_KEYS),
+                    model: take_str(&mut attrs, &MODEL_KEYS),
+                    tool_name: take_str(&mut attrs, &TOOL_KEYS),
+                    success: take_bool(&mut attrs, &SUCCESS_KEYS),
+                    duration_ms: take_f64(&mut attrs, &DURATION_KEYS),
+                    input_tokens: take_i64(&mut attrs, &INPUT_KEYS),
+                    output_tokens: take_i64(&mut attrs, &OUTPUT_KEYS),
+                    cache_read_tokens: take_i64(&mut attrs, &CACHE_READ_KEYS),
+                    cache_creation_tokens: take_i64(&mut attrs, &CACHE_CREATE_KEYS),
+                    cost_usd: take_f64(&mut attrs, &COST_KEYS),
+                    attrs: Map::new(),
+                };
+                for k in DROP_KEYS {
+                    attrs.remove(k);
+                }
+                e.attrs = attrs;
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
+fn point_value(p: &NumberDataPoint) -> f64 {
+    match p.value {
+        Some(number_data_point::Value::AsDouble(d)) => d,
+        Some(number_data_point::Value::AsInt(i)) => i as f64,
+        None => 0.0,
+    }
+}
+
+/// Returns number points plus the count of points of unsupported kinds (histograms, summaries).
+pub fn metrics_to_points(req: &ExportMetricsServiceRequest) -> (Vec<RawPoint>, usize) {
+    let mut out = Vec::new();
+    let mut skipped = 0usize;
+    for rm in &req.resource_metrics {
+        let res = rm.resource.as_ref().map(|r| kvs_to_map(&r.attributes)).unwrap_or_default();
+        let service = service_of(&res);
+        for sm in &rm.scope_metrics {
+            for m in &sm.metrics {
+                let (points, temporality) = match &m.data {
+                    Some(metric::Data::Sum(s)) => {
+                        let t = if s.aggregation_temporality == AggregationTemporality::Cumulative as i32 {
+                            Temporality::Cumulative
+                        } else {
+                            Temporality::Delta
+                        };
+                        (&s.data_points, t)
+                    }
+                    Some(metric::Data::Gauge(g)) => (&g.data_points, Temporality::Gauge),
+                    Some(metric::Data::Histogram(h)) => {
+                        skipped += h.data_points.len();
+                        continue;
+                    }
+                    Some(metric::Data::ExponentialHistogram(h)) => {
+                        skipped += h.data_points.len();
+                        continue;
+                    }
+                    Some(metric::Data::Summary(s)) => {
+                        skipped += s.data_points.len();
+                        continue;
+                    }
+                    None => continue,
+                };
+                for p in points {
+                    let mut attrs = kvs_to_map(&p.attributes);
+                    out.push(RawPoint {
+                        ts_ms: nanos_to_ms(p.time_unix_nano),
+                        start_ms: nanos_to_ms(p.start_time_unix_nano),
+                        service: service.clone(),
+                        name: m.name.clone(),
+                        temporality,
+                        session_id: take_str(&mut attrs, &SESSION_KEYS),
+                        model: take_str(&mut attrs, &MODEL_KEYS),
+                        kind: take_str(&mut attrs, &["type"]),
+                        value: point_value(p),
+                        attrs,
+                    });
+                }
+            }
+        }
+    }
+    (out, skipped)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn traces_to_spans(req: &ExportTraceServiceRequest) -> Vec<Span> {
+    let mut out = Vec::new();
+    for rs in &req.resource_spans {
+        let res = rs.resource.as_ref().map(|r| kvs_to_map(&r.attributes)).unwrap_or_default();
+        let service = service_of(&res);
+        for ss in &rs.scope_spans {
+            for sp in &ss.spans {
+                let mut attrs = kvs_to_map(&sp.attributes);
+                out.push(Span {
+                    trace_id: hex(&sp.trace_id),
+                    span_id: hex(&sp.span_id),
+                    parent_span_id: hex(&sp.parent_span_id),
+                    service: service.clone(),
+                    name: sp.name.clone(),
+                    start_ms: nanos_to_ms(sp.start_time_unix_nano),
+                    end_ms: nanos_to_ms(sp.end_time_unix_nano),
+                    status_code: sp.status.as_ref().map(|s| s.code).unwrap_or(0),
+                    session_id: take_str(&mut attrs, &SESSION_KEYS),
+                    attrs,
+                });
+            }
+        }
+    }
+    out
+}
