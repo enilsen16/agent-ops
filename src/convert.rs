@@ -19,11 +19,11 @@ const MODEL_KEYS: [&str; 2] = ["model", "slug"];
 const INPUT_KEYS: [&str; 2] = ["input_tokens", "input_token_count"];
 const OUTPUT_KEYS: [&str; 2] = ["output_tokens", "output_token_count"];
 const CACHE_READ_KEYS: [&str; 2] = ["cache_read_tokens", "cached_token_count"];
-const CACHE_CREATE_KEYS: [&str; 1] = ["cache_creation_tokens"];
+const CACHE_CREATE_KEYS: [&str; 2] = ["cache_creation_tokens", "cache_write_token_count"];
 const TOOL_KEYS: [&str; 1] = ["tool_name"];
 const SUCCESS_KEYS: [&str; 1] = ["success"];
 const DURATION_KEYS: [&str; 1] = ["duration_ms"];
-const COST_KEYS: [&str; 1] = ["cost_usd"];
+const COST_KEYS: [&str; 2] = ["cost_usd", "usage.estimated_usd"];
 const DROP_KEYS: [&str; 2] = ["event.name", "service.name"];
 
 /// Who the user is. Dropped by default, because agents read this data over SQL and the results
@@ -192,11 +192,12 @@ pub fn logs_to_events_with(req: &ExportLogsServiceRequest, now_ms: i64, pv: &Pri
                     _ => None,
                 });
                 let attr_name = attrs.get("event.name").and_then(|v| v.as_str()).map(str::to_string);
-                let raw_name = if !rec.event_name.is_empty() {
-                    rec.event_name.clone()
-                } else {
-                    attr_name.or(body_name).unwrap_or_default()
-                };
+                // Codex logs through tracing, whose OTLP bridge fills the record name from source
+                // metadata, so the event.name attribute is the reliable name.
+                let record_name = (!rec.event_name.is_empty()).then(|| rec.event_name.clone());
+                let raw_name = attr_name.or(record_name).or(body_name).unwrap_or_default();
+                // Codex input_token_count includes cached tokens; Claude Code input_tokens does not.
+                let input_includes_cached = attrs.contains_key("input_token_count") && !attrs.contains_key("input_tokens");
                 let ts_ms = if rec.time_unix_nano > 0 {
                     nanos_to_ms(rec.time_unix_nano)
                 } else if rec.observed_time_unix_nano > 0 {
@@ -220,6 +221,11 @@ pub fn logs_to_events_with(req: &ExportLogsServiceRequest, now_ms: i64, pv: &Pri
                     cost_usd: take_f64(&mut attrs, &COST_KEYS),
                     attrs: Map::new(),
                 };
+                if input_includes_cached {
+                    if let (Some(i), Some(c)) = (e.input_tokens, e.cache_read_tokens) {
+                        e.input_tokens = Some((i - c).max(0));
+                    }
+                }
                 for k in DROP_KEYS {
                     attrs.remove(k);
                 }

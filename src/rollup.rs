@@ -102,15 +102,21 @@ fn has_tokens(e: &Event) -> bool {
     e.input_tokens.is_some() || e.output_tokens.is_some() || e.cache_read_tokens.is_some() || e.cache_creation_tokens.is_some()
 }
 
+fn failed_attempt(e: &Event) -> bool {
+    let status = e.attrs.get("http.response.status_code").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+    e.attrs.contains_key("error.message") || status.is_some_and(|s| s >= 400)
+}
+
 pub fn rollup(events: &[Event], points: &[MetricPoint], g: Grain) -> Rollups {
     let mut r = Rollups::default();
     for e in events {
         let bucket_ms = bucket_start(e.ts_ms, g);
         let session = e.session_id.clone().unwrap_or_default();
-        let is_req = e.event_name == "api_request";
-        let is_err = e.event_name == "api_error";
-        // Codex reports tokens on sse_event, so any event with token fields counts toward usage.
-        if is_req || is_err || has_tokens(e) {
+        // Codex sends responses over websockets as well as HTTP; each is one model request.
+        let is_req = e.event_name == "api_request" || e.event_name == "websocket_request";
+        let is_err = e.event_name == "api_error" || (is_req && failed_attempt(e));
+        // Codex reports tokens on sse_event and cost on turn_cost, so those count toward usage too.
+        if is_req || is_err || has_tokens(e) || e.cost_usd.is_some() {
             let a = r
                 .api
                 .entry(ApiKey { bucket_ms, service: e.service.clone(), session_id: session.clone(), model: e.model.clone().unwrap_or_default() })

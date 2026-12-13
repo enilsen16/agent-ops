@@ -47,7 +47,12 @@ export OTEL_METRIC_EXPORT_INTERVAL=10000
 export OTEL_LOGS_EXPORT_INTERVAL=5000
 ```
 
-For Codex, set its `[otel]` exporter to OTLP gRPC at `http://127.0.0.1:4317` (see the Codex config reference). Codex token fields (`input_token_count`, `cached_token_count`, `conversation.id`) map to the same columns as the Claude Code fields.
+For Codex, set its `[otel]` exporter to OTLP gRPC at `http://127.0.0.1:4317` (see the Codex config reference). Codex fields map to the same columns as the Claude Code fields:
+
+- `conversation.id` is `session_id`, and the `event.name` attribute is the event name.
+- On `sse_event`, `input_token_count` includes cached tokens, so `input_tokens` stores it minus `cached_token_count`, as Claude Code does. `cache_write_token_count` is `cache_creation_tokens`.
+- `turn_cost` (`usage.estimated_usd`) is `cost_usd`.
+- `websocket_request` counts as a request. A request with `error.message` or an HTTP status of 400 or more also counts as an error.
 
 ## Data
 
