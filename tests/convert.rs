@@ -88,9 +88,9 @@ fn missing_timestamp_falls_back_to_observed_then_now() {
 #[test]
 fn long_attribute_values_are_capped() {
     let big = "x".repeat(MAX_ATTR_CHARS * 3);
-    let r = record(1, "claude_code.user_prompt", vec![s("prompt", &big)]);
+    let r = record(1, "claude_code.api_error", vec![s("error", &big)]);
     let e = &logs_to_events(&logs("claude-code", vec![r]), 0)[0];
-    let v = e.attrs.get("prompt").unwrap().as_str().unwrap();
+    let v = e.attrs.get("error").unwrap().as_str().unwrap();
     assert!(v.chars().count() <= MAX_ATTR_CHARS + 16, "len {}", v.len());
     assert!(v.ends_with("…[truncated]"));
 }

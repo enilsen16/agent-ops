@@ -105,3 +105,19 @@ fn reopening_keeps_schema_and_data() {
     let mode: String = st.conn().query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
     assert_eq!(mode, "wal");
 }
+
+#[test]
+fn cumulative_state_survives_restart() {
+    let path = temp_db("cumulative-restart");
+    let point = |ts: i64, v: f64| {
+        let req = metrics("claude-code", vec![sum_metric("claude_code.cost.usage", AggregationTemporality::Cumulative,
+            vec![sum_point(ts, 0, v, vec![s("session.id", "s1")])])]);
+        Batch { points: metrics_to_points(&req).0, ..Default::default() }
+    };
+    Store::open(&path).unwrap().write(point(60_000, 1.0)).unwrap();
+    // The exporter keeps its running total while agent-ops restarts.
+    Store::open(&path).unwrap().write(point(120_000, 3.0)).unwrap();
+    let st = Store::open(&path).unwrap();
+    let total: f64 = st.conn().query_row("SELECT sum(value) FROM metric_minute", [], |r| r.get(0)).unwrap();
+    assert_eq!(total, 3.0, "not 4.0: the second point is a delta of 2.0");
+}

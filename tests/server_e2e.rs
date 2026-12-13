@@ -42,6 +42,7 @@ async fn grpc_and_http_ingest_reach_rollups_and_the_query_api() {
         retention: Retention::default(),
         flush_interval: Duration::from_millis(100),
         dashboards_dir: None,
+        privacy: Default::default(),
     };
     tokio::spawn(serve(cfg));
     tokio::time::sleep(Duration::from_millis(300)).await;

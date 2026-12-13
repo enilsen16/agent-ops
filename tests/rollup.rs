@@ -131,3 +131,16 @@ fn metric_rollup_sums_deltas_and_ignores_gauges() {
     assert_eq!(r.metric.len(), 1);
     assert_eq!(*r.metric.values().next().unwrap(), 150.0);
 }
+
+#[test]
+fn staged_deltas_do_not_change_state_until_commit() {
+    let mut t = DeltaTracker::default();
+    t.apply(raw(60, 0, 1.0, Temporality::Cumulative));
+    let staged = t.stage(vec![raw(120, 0, 3.0, Temporality::Cumulative), raw(180, 0, 4.0, Temporality::Cumulative)]);
+    assert_eq!(staged.points.iter().map(|p| p.value).collect::<Vec<_>>(), vec![2.0, 1.0], "points in one batch chain");
+    // A failed write drops `staged`; the same points again give the same deltas.
+    let again = t.stage(vec![raw(120, 0, 3.0, Temporality::Cumulative)]);
+    assert_eq!(again.points[0].value, 2.0);
+    t.commit(staged.updates);
+    assert_eq!(t.apply(raw(240, 0, 4.5, Temporality::Cumulative)).unwrap().value, 0.5);
+}
