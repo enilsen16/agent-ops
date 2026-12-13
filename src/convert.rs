@@ -26,6 +26,23 @@ const DURATION_KEYS: [&str; 1] = ["duration_ms"];
 const COST_KEYS: [&str; 1] = ["cost_usd"];
 const DROP_KEYS: [&str; 2] = ["event.name", "service.name"];
 
+/// Who the user is. Dropped by default, because agents read this data over SQL and the results
+/// go to a remote model.
+pub const IDENTITY_KEYS: &[&str] =
+    &["user.email", "user.account_uuid", "user.account_id", "user.id", "user.name", "organization.id", "enduser.id"];
+
+/// What the user said or ran. Replaced by `<key>_chars` by default.
+pub const CONTENT_KEYS: &[&str] = &[
+    "prompt", "tool_parameters", "tool_input", "tool_output", "tool_result", "arguments", "api_request_body",
+    "api_response_body", "request_body", "response_body", "response", "assistant_response", "text", "content",
+];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Privacy {
+    pub keep_identity: bool,
+    pub keep_content: bool,
+}
+
 pub fn normalize_event_name(raw: &str) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -67,6 +84,24 @@ fn cap(s: &str) -> String {
 fn kvs_to_map(kvs: &[KeyValue]) -> Map<String, Value> {
     let mut m = Map::new();
     for kv in kvs {
+        m.insert(kv.key.clone(), kv.value.as_ref().map(any_to_json).unwrap_or(Value::Null));
+    }
+    m
+}
+
+fn scrubbed(kvs: &[KeyValue], p: &Privacy) -> Map<String, Value> {
+    let mut m = Map::new();
+    for kv in kvs {
+        let key = kv.key.as_str();
+        if !p.keep_identity && IDENTITY_KEYS.contains(&key) {
+            continue;
+        }
+        if !p.keep_content && CONTENT_KEYS.contains(&key) {
+            if let Some(AnyValue { value: Some(any_value::Value::StringValue(v)), .. }) = &kv.value {
+                m.insert(format!("{key}_chars"), Value::from(v.chars().count()));
+                continue;
+            }
+        }
         m.insert(kv.key.clone(), kv.value.as_ref().map(any_to_json).unwrap_or(Value::Null));
     }
     m
@@ -138,14 +173,18 @@ fn service_of(resource_attrs: &Map<String, Value>) -> String {
 }
 
 pub fn logs_to_events(req: &ExportLogsServiceRequest, now_ms: i64) -> Vec<Event> {
+    logs_to_events_with(req, now_ms, &Privacy::default())
+}
+
+pub fn logs_to_events_with(req: &ExportLogsServiceRequest, now_ms: i64, pv: &Privacy) -> Vec<Event> {
     let mut out = Vec::new();
     for rl in &req.resource_logs {
-        let res = rl.resource.as_ref().map(|r| kvs_to_map(&r.attributes)).unwrap_or_default();
+        let res = rl.resource.as_ref().map(|r| scrubbed(&r.attributes, pv)).unwrap_or_default();
         let service = service_of(&res);
         for sl in &rl.scope_logs {
             for rec in &sl.log_records {
                 let mut attrs = res.clone();
-                for (k, v) in kvs_to_map(&rec.attributes) {
+                for (k, v) in scrubbed(&rec.attributes, pv) {
                     attrs.insert(k, v);
                 }
                 let body_name = rec.body.as_ref().and_then(|b| match &b.value {
@@ -202,6 +241,10 @@ fn point_value(p: &NumberDataPoint) -> f64 {
 
 /// Returns number points plus the count of points of unsupported kinds (histograms, summaries).
 pub fn metrics_to_points(req: &ExportMetricsServiceRequest) -> (Vec<RawPoint>, usize) {
+    metrics_to_points_with(req, &Privacy::default())
+}
+
+pub fn metrics_to_points_with(req: &ExportMetricsServiceRequest, pv: &Privacy) -> (Vec<RawPoint>, usize) {
     let mut out = Vec::new();
     let mut skipped = 0usize;
     for rm in &req.resource_metrics {
@@ -234,7 +277,7 @@ pub fn metrics_to_points(req: &ExportMetricsServiceRequest) -> (Vec<RawPoint>, u
                     None => continue,
                 };
                 for p in points {
-                    let mut attrs = kvs_to_map(&p.attributes);
+                    let mut attrs = scrubbed(&p.attributes, pv);
                     out.push(RawPoint {
                         ts_ms: nanos_to_ms(p.time_unix_nano),
                         start_ms: nanos_to_ms(p.start_time_unix_nano),
@@ -259,13 +302,17 @@ fn hex(b: &[u8]) -> String {
 }
 
 pub fn traces_to_spans(req: &ExportTraceServiceRequest) -> Vec<Span> {
+    traces_to_spans_with(req, &Privacy::default())
+}
+
+pub fn traces_to_spans_with(req: &ExportTraceServiceRequest, pv: &Privacy) -> Vec<Span> {
     let mut out = Vec::new();
     for rs in &req.resource_spans {
         let res = rs.resource.as_ref().map(|r| kvs_to_map(&r.attributes)).unwrap_or_default();
         let service = service_of(&res);
         for ss in &rs.scope_spans {
             for sp in &ss.spans {
-                let mut attrs = kvs_to_map(&sp.attributes);
+                let mut attrs = scrubbed(&sp.attributes, pv);
                 out.push(Span {
                     trace_id: hex(&sp.trace_id),
                     span_id: hex(&sp.span_id),

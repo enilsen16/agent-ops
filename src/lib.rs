@@ -1,6 +1,7 @@
 pub mod convert;
 pub mod dashboard;
 pub mod delta;
+pub mod launchd;
 pub mod model;
 pub mod net;
 pub mod query;

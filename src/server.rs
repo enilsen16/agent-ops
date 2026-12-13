@@ -1,6 +1,6 @@
 //! OTLP receivers (gRPC and HTTP/protobuf), the single writer thread, and the dashboard/SQL API.
 
-use crate::convert::{logs_to_events, metrics_to_points, traces_to_spans};
+use crate::convert::{logs_to_events_with, metrics_to_points_with, traces_to_spans_with, Privacy};
 use crate::dashboard::{load_all, Dashboard};
 use crate::net::{ensure_loopback, host_allowed};
 use crate::query::{open_reader, run, QueryOpts};
@@ -44,6 +44,7 @@ pub struct Config {
     pub retention: Retention,
     pub flush_interval: Duration,
     pub dashboards_dir: Option<PathBuf>,
+    pub privacy: Privacy,
 }
 
 #[derive(Default)]
@@ -89,15 +90,15 @@ impl App {
     }
 
     fn logs(&self, r: &ExportLogsServiceRequest) -> bool {
-        self.submit(Batch { events: logs_to_events(r, crate::now_ms()), ..Default::default() })
+        self.submit(Batch { events: logs_to_events_with(r, crate::now_ms(), &self.cfg.privacy), ..Default::default() })
     }
     fn metrics(&self, r: &ExportMetricsServiceRequest) -> bool {
-        let (points, skipped) = metrics_to_points(r);
+        let (points, skipped) = metrics_to_points_with(r, &self.cfg.privacy);
         self.counters.skipped_points.fetch_add(skipped as u64, Ordering::Relaxed);
         self.submit(Batch { points, ..Default::default() })
     }
     fn traces(&self, r: &ExportTraceServiceRequest) -> bool {
-        self.submit(Batch { spans: traces_to_spans(r), ..Default::default() })
+        self.submit(Batch { spans: traces_to_spans_with(r, &self.cfg.privacy), ..Default::default() })
     }
 }
 

@@ -9,12 +9,31 @@ agent-ops is a local OpenTelemetry store for coding agents. It is one binary, an
 
 It binds only loopback addresses unless you give `--allow-remote`. It sends nothing out.
 
+## Privacy
+
+Agents read this data with SQL, and SQL results go into the model's context. So agent-ops removes some data when it arrives:
+
+- It drops identity attributes: `user.email`, `user.account_uuid`, `user.id`, `organization.id` and similar.
+- It replaces prompt and tool text (`prompt`, `tool_parameters`, `tool_input`, raw API bodies) with its length, as `<key>_chars`.
+
+`serve --keep-identity` and `serve --keep-content` keep these values. Other string attributes are cut at 4096 characters.
+
 ## Start
 
 ```bash
 cargo build --release            # with mise: mise x rust@stable -- cargo build --release
 target/release/agent-ops serve
 ```
+
+To run it at login and restart it after a crash, install it as a launchd agent. Copy the binary to a stable path first:
+
+```bash
+cp target/release/agent-ops ~/.local/bin/
+~/.local/bin/agent-ops install            # serve flags after `install` go into the service
+~/.local/bin/agent-ops uninstall
+```
+
+Logs go to `~/Library/Logs/agent-ops.log`. `install` again replaces the service and its flags.
 
 Send Claude Code telemetry to it. `agent-ops env` prints these lines:
 
@@ -35,7 +54,7 @@ For Codex, set its `[otel]` exporter to OTLP gRPC at `http://127.0.0.1:4317` (se
 | Table | Contents | Kept (default) |
 |---|---|---|
 | `events` | One row per log event. Typed columns: `ts_ms`, `service`, `event_name`, `session_id`, `model`, `tool_name`, `success`, `duration_ms`, token counts, `cost_usd`. Other attributes are in `attrs` (JSON). | 7 days |
-| `metric_points` | Number data points. Cumulative sums are stored as deltas, so `sum(value)` is correct. | 7 days |
+| `metric_points` | Number data points. Cumulative sums are stored as deltas, so `sum(value)` is correct. The last value of each cumulative series is kept in `delta_state`, so a restart does not count a total twice. | 7 days |
 | `spans` | Trace spans. | 7 days |
 | `api_minute`, `api_hour` | Requests, errors, tokens, cost and latency sum per bucket, service, session and model. | 90 days / 400 days |
 | `tool_minute`, `tool_hour` | Tool calls, failures and duration per bucket, session and tool. | 90 / 400 days |
@@ -122,5 +141,6 @@ The soak uses ports 14317-14319, so it can run next to a normal instance.
 | `src/rollup.rs` | Minute and hour summaries, latency buckets |
 | `src/store.rs` | Schema, batched writes with summaries in one transaction, retention |
 | `src/query.rs` | Read-only SQL guard |
+| `src/launchd.rs` | `install` and `uninstall` for the launchd agent |
 | `src/server.rs` | OTLP gRPC and HTTP receivers, writer thread, dashboard API |
 | `src/bin/loadgen.rs` | Synthetic Claude Code load for soak tests |

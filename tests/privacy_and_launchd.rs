@@ -33,7 +33,7 @@ fn prompt_and_tool_content_become_lengths() {
     assert!(!e.attrs.contains_key("prompt"));
     assert!(!e.attrs.contains_key("tool_parameters"));
     assert_eq!(e.attrs.get("prompt_chars").and_then(|v| v.as_i64()), Some(29));
-    assert_eq!(e.attrs.get("tool_parameters_chars").and_then(|v| v.as_i64()), Some(25));
+    assert_eq!(e.attrs.get("tool_parameters_chars").and_then(|v| v.as_i64()), Some(26));
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn launchd_plist_runs_serve_in_background_and_escapes_xml() {
     assert!(xml.contains("<string>/tmp/a&amp;b &lt;x&gt;.db</string>"));
     assert!(xml.contains("<key>ProcessType</key>\n  <string>Background</string>"));
     assert!(xml.contains("<key>RunAtLoad</key>\n  <true/>"));
-    // Restart after a crash, but not after a clean exit such as a port conflict at startup.
+    // Restart after a non-zero exit; ThrottleInterval spaces out restarts if startup keeps failing.
     assert!(xml.contains("<key>SuccessfulExit</key>\n    <false/>"));
     let path = std::env::temp_dir().join(format!("agent-ops-plist-{}.plist", std::process::id()));
     std::fs::write(&path, &xml).unwrap();

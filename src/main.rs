@@ -1,3 +1,5 @@
+use agent_ops::convert::Privacy;
+use agent_ops::launchd;
 use agent_ops::query::{open_reader, parse_duration_ms, run, QueryOpts};
 use agent_ops::server::{serve, Config};
 use agent_ops::store::{Retention, Store};
@@ -9,6 +11,9 @@ const USAGE: &str = "agent-ops: local OpenTelemetry store and dashboards for cod
 USAGE:
   agent-ops serve  [--db PATH] [--grpc ADDR] [--http ADDR] [--ui ADDR] [--allow-remote]
                    [--raw-days N] [--minute-days N] [--hour-days N] [--dashboards DIR]
+                   [--keep-identity] [--keep-content]
+  agent-ops install [serve flags]   run serve at login as a launchd agent (logs: ~/Library/Logs/agent-ops.log)
+  agent-ops uninstall
   agent-ops sql    [--db PATH] [--since 6h] [--max-rows N] [--timeout-s N] \"SELECT ...\"
   agent-ops schema [--db PATH]
   agent-ops prune  [--db PATH] [--raw-days N] [--minute-days N] [--hour-days N]
@@ -17,6 +22,8 @@ USAGE:
 Defaults: --db $AGENT_OPS_DB or ~/.local/share/agent-ops/agent-ops.db,
           --grpc 127.0.0.1:4317, --http 127.0.0.1:4318, --ui 127.0.0.1:4319,
           --dashboards ~/.config/agent-ops/dashboards
+By default user.email, account and organization ids are dropped, and prompt and tool text
+is stored only as a length (<key>_chars). --keep-identity and --keep-content turn that off.
 SQL params: :from and :to (epoch ms, from --since) and :bucket (ms, default 60000).";
 
 struct Args {
@@ -90,6 +97,7 @@ fn main() {
                 retention: retention(&mut a),
                 flush_interval: Duration::from_millis(a.num("--flush-ms", 2_000) as u64),
                 dashboards_dir: Some(a.opt("--dashboards").map(PathBuf::from).unwrap_or_else(|| home().join(".config/agent-ops/dashboards"))),
+                privacy: Privacy { keep_identity: a.flag("--keep-identity"), keep_content: a.flag("--keep-content") },
             };
             if let Some(x) = a.rest.first() {
                 die(&format!("unknown argument {x}"));
@@ -138,6 +146,20 @@ fn main() {
                 Err(e) => die(&e.to_string()),
             }
         }
+        "install" => {
+            let exe = std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_else(|e| die(&e.to_string()));
+            if exe.components().any(|c| c.as_os_str() == "target") {
+                eprintln!("agent-ops: note: installing a binary from a cargo target dir; a rebuild or `cargo clean` changes it");
+            }
+            match launchd::install(&exe, &a.rest) {
+                Ok(p) => println!("installed {} (logs: {})", p.display(), launchd::log_path().display()),
+                Err(e) => die(&e),
+            }
+        }
+        "uninstall" => match launchd::uninstall() {
+            Ok(()) => println!("uninstalled {}", launchd::LABEL),
+            Err(e) => die(&e),
+        },
         "env" => {
             let g = addr(&mut a, "--grpc", "127.0.0.1:4317");
             println!(

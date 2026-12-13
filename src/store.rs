@@ -1,6 +1,6 @@
 //! SQLite storage. One writer owns this; readers open their own connections (see `query`).
 
-use crate::delta::DeltaTracker;
+use crate::delta::{DeltaTracker, Last};
 use crate::model::{Event, MetricPoint, RawPoint, Span};
 use crate::rollup::{rollup, Grain};
 use rusqlite::{params, Connection, Transaction};
@@ -53,6 +53,11 @@ pub fn schema_sql() -> String {
         "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 INSERT OR IGNORE INTO meta VALUES ('schema_version', '1');
+
+-- Last value of each cumulative series, so deltas stay correct across restarts.
+CREATE TABLE IF NOT EXISTS delta_state (
+  series_key TEXT PRIMARY KEY, start_ms INTEGER NOT NULL, value REAL NOT NULL, seen_ms INTEGER NOT NULL
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS events (
   ts_ms INTEGER NOT NULL,
@@ -170,7 +175,11 @@ impl Store {
              PRAGMA temp_store=FILE;",
         )?;
         conn.execute_batch(&schema_sql())?;
-        Ok(Store { conn, tracker: DeltaTracker::default() })
+        let state: Vec<(String, Last)> = conn
+            .prepare("SELECT series_key, start_ms, value, seen_ms FROM delta_state")?
+            .query_map([], |r| Ok((r.get(0)?, Last { start_ms: r.get(1)?, value: r.get(2)?, seen_ms: r.get(3)? })))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Store { conn, tracker: DeltaTracker::from_state(state) })
     }
 
     pub fn conn(&self) -> &Connection {
@@ -179,16 +188,25 @@ impl Store {
 
     /// Writes raw rows and folds them into the minute and hour rollups in one transaction.
     pub fn write(&mut self, batch: Batch) -> rusqlite::Result<usize> {
-        let points: Vec<MetricPoint> = batch.points.into_iter().filter_map(|p| self.tracker.apply(p)).collect();
+        let staged = self.tracker.stage(batch.points);
+        let points: &[MetricPoint] = &staged.points;
         let tx = self.conn.transaction()?;
         insert_events(&tx, &batch.events)?;
-        insert_points(&tx, &points)?;
+        insert_points(&tx, points)?;
         insert_spans(&tx, &batch.spans)?;
         for g in [Grain::Minute, Grain::Hour] {
-            upsert_rollups(&tx, &batch.events, &points, g)?;
+            upsert_rollups(&tx, &batch.events, points, g)?;
+        }
+        {
+            let mut st = tx.prepare_cached("INSERT OR REPLACE INTO delta_state VALUES (?1, ?2, ?3, ?4)")?;
+            for (k, l) in &staged.updates {
+                st.execute(params![k, l.start_ms, l.value, l.seen_ms])?;
+            }
         }
         tx.commit()?;
-        Ok(batch.events.len() + points.len() + batch.spans.len())
+        let n = batch.events.len() + points.len() + batch.spans.len();
+        self.tracker.commit(staged.updates);
+        Ok(n)
     }
 
     pub fn prune(&mut self, now_ms: i64, r: &Retention) -> rusqlite::Result<PruneStats> {
@@ -206,6 +224,7 @@ impl Store {
             st.minute_rows += tx.execute(&format!("DELETE FROM {t}_minute WHERE bucket_ms < ?1"), [min_cut])?;
             st.hour_rows += tx.execute(&format!("DELETE FROM {t}_hour WHERE bucket_ms < ?1"), [hour_cut])?;
         }
+        tx.execute("DELETE FROM delta_state WHERE seen_ms < ?1", [now_ms - DAY_MS])?;
         tx.commit()?;
         self.conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;")?;
         self.tracker.prune(now_ms - DAY_MS);
