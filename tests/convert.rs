@@ -54,19 +54,49 @@ fn codex_aliases_map_to_the_same_columns() {
     let e = &ev[0];
     assert_eq!(e.event_name, "sse_event");
     assert_eq!(e.session_id.as_deref(), Some("c-9"));
-    assert_eq!(e.input_tokens, Some(300));
+    assert_eq!(e.input_tokens, Some(100), "Codex input includes cached tokens; stored input excludes them, like Claude Code");
     assert_eq!(e.output_tokens, Some(40));
     assert_eq!(e.cache_read_tokens, Some(200));
 }
 
 #[test]
-fn event_name_prefers_record_field_then_attribute_then_body() {
+fn event_name_prefers_attribute_then_record_field_then_body() {
     let mut r = record(1, "claude_code.user_prompt", vec![]);
     assert_eq!(logs_to_events(&logs("claude-code", vec![r.clone()]), 0)[0].event_name, "user_prompt");
-    r.attributes.push(s("event.name", "tool_decision"));
-    assert_eq!(logs_to_events(&logs("claude-code", vec![r.clone()]), 0)[0].event_name, "tool_decision");
     r.event_name = "claude_code.api_error".into();
-    assert_eq!(logs_to_events(&logs("claude-code", vec![r]), 0)[0].event_name, "api_error");
+    assert_eq!(logs_to_events(&logs("claude-code", vec![r.clone()]), 0)[0].event_name, "api_error");
+    r.attributes.push(s("event.name", "tool_decision"));
+    assert_eq!(logs_to_events(&logs("claude-code", vec![r]), 0)[0].event_name, "tool_decision");
+}
+
+#[test]
+fn codex_record_name_from_tracing_metadata_does_not_hide_event_name() {
+    // opentelemetry-appender-tracing fills the record name from tracing metadata, not from event.name.
+    let mut r = record(1, "", vec![s("event.name", "codex.sse_event"), s("event.kind", "response.completed")]);
+    r.event_name = "event codex-rs/otel/src/events/session_telemetry.rs:1216".into();
+    assert_eq!(logs_to_events(&logs("codex_cli_rs", vec![r]), 0)[0].event_name, "sse_event");
+}
+
+#[test]
+fn codex_cache_write_and_turn_cost_map_to_columns() {
+    let usage = record(1, "", vec![
+        s("event.name", "codex.sse_event"),
+        s("input_token_count", "1000"),
+        i("cached_token_count", 800),
+        i("cache_write_token_count", 50),
+        s("output_token_count", "70"),
+    ]);
+    let cost = record(2, "", vec![s("event.name", "codex.turn_cost"), s("usage.estimated_usd", "0.0123"), s("conversation.id", "c-1")]);
+    let ev = logs_to_events(&logs("codex_cli_rs", vec![usage, cost]), 0);
+    assert_eq!((ev[0].input_tokens, ev[0].cache_read_tokens, ev[0].cache_creation_tokens), (Some(200), Some(800), Some(50)));
+    assert_eq!(ev[1].event_name, "turn_cost");
+    assert_eq!(ev[1].cost_usd, Some(0.0123));
+}
+
+#[test]
+fn codex_input_never_goes_negative() {
+    let r = record(1, "", vec![s("event.name", "codex.sse_event"), i("input_token_count", 10), i("cached_token_count", 50)]);
+    assert_eq!(logs_to_events(&logs("codex_cli_rs", vec![r]), 0)[0].input_tokens, Some(0));
 }
 
 #[test]

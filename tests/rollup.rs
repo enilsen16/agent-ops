@@ -144,3 +144,21 @@ fn staged_deltas_do_not_change_state_until_commit() {
     t.commit(staged.updates);
     assert_eq!(t.apply(raw(240, 0, 4.5, Temporality::Cumulative)).unwrap().value, 0.5);
 }
+
+#[test]
+fn codex_failed_attempts_and_websocket_requests_roll_up() {
+    let recs = vec![
+        record(1_000, "", vec![s("event.name", "codex.api_request"), s("conversation.id", "c"), s("model", "gpt"), s("duration_ms", "100")]),
+        record(2_000, "", vec![s("event.name", "codex.api_request"), s("conversation.id", "c"), s("model", "gpt"), s("duration_ms", "90"),
+            s("error.message", "502 Bad Gateway"), i("http.response.status_code", 502)]),
+        record(3_000, "", vec![s("event.name", "codex.websocket_request"), s("conversation.id", "c"), s("model", "gpt"), s("duration_ms", "40")]),
+        record(4_000, "", vec![s("event.name", "codex.turn_cost"), s("conversation.id", "c"), s("model", "gpt"), s("usage.estimated_usd", "0.25")]),
+    ];
+    let ev = logs_to_events(&logs("codex_cli_rs", recs), 0);
+    let r = rollup(&ev, &[], Grain::Minute);
+    assert_eq!(r.api.len(), 1);
+    let a = r.api.values().next().unwrap();
+    assert_eq!(a.requests, 3, "HTTP attempts and websocket requests are requests");
+    assert_eq!(a.errors, 1, "a failed attempt is an error");
+    assert!((a.cost_usd - 0.25).abs() < 1e-12, "turn cost counts toward spend");
+}
