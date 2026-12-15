@@ -73,6 +73,8 @@ fn schema_inspection_pragmas_are_allowed() {
 fn multiple_statements_are_rejected() {
     let p = seeded("q-multi");
     let c = open_reader(&p).unwrap();
+    assert!(run(&c, "SELECT 1; SELECT 2", &QueryOpts::default()).is_err());
+    assert!(run(&c, "SELECT ';'; -- trailing comment", &QueryOpts::default()).is_ok());
     assert!(run(&c, "SELECT 1; DELETE FROM events", &QueryOpts::default()).is_err());
 }
 
@@ -82,6 +84,15 @@ fn row_cap_truncates() {
     let c = open_reader(&p).unwrap();
     let r = run(&c, "SELECT * FROM events", &QueryOpts { max_rows: 7, ..Default::default() }).unwrap();
     assert_eq!(r.rows.len(), 7);
+    assert!(r.truncated);
+}
+
+#[test]
+fn byte_cap_truncates_wide_results() {
+    let p = seeded("q-bytes");
+    let c = open_reader(&p).unwrap();
+    let r = run(&c, "SELECT * FROM events", &QueryOpts { max_rows: 1000, max_bytes: 500, ..Default::default() }).unwrap();
+    assert!(!r.rows.is_empty() && r.rows.len() < 50);
     assert!(r.truncated);
 }
 

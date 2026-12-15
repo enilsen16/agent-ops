@@ -6,6 +6,7 @@ pub mod launchd;
 pub mod local;
 pub mod model;
 pub mod net;
+mod opencode;
 pub mod project;
 pub mod query;
 mod redact;

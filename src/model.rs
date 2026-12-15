@@ -44,6 +44,11 @@ pub struct RawPoint {
 impl RawPoint {
     /// Identity of the time series this point belongs to.
     pub fn series_key(&self) -> String {
+        let attrs = if self.attrs.is_empty() {
+            "{}".to_string()
+        } else {
+            serde_json::to_string(&self.attrs).unwrap_or_else(|_| "{}".into())
+        };
         format!(
             "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
             self.service,
@@ -51,7 +56,7 @@ impl RawPoint {
             self.session_id.as_deref().unwrap_or(""),
             self.model.as_deref().unwrap_or(""),
             self.kind.as_deref().unwrap_or(""),
-            Value::Object(self.attrs.clone())
+            attrs
         )
     }
 }

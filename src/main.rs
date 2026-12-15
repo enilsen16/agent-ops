@@ -12,7 +12,7 @@ const USAGE: &str = "agent-ops: local OpenTelemetry store and dashboards for cod
 USAGE:
   agent-ops serve  [--db PATH] [--grpc ADDR] [--http ADDR] [--ui ADDR] [--allow-remote]
                    [--raw-days N] [--minute-days N] [--hour-days N] [--dashboards DIR]
-                   [--keep-identity] [--keep-content] [--t3-db PATH] [--t3-actions | --t3-actions-for PATH] [--prq-dir DIR]
+                   [--keep-identity] [--keep-content] [--opencode-db PATH] [--t3-db PATH] [--t3-actions | --t3-actions-for PATH] [--prq-dir DIR]
   agent-ops install [serve flags]   run serve at login as a launchd agent (logs: ~/Library/Logs/agent-ops.log)
   agent-ops uninstall
   agent-ops eval traces|generate [--root PATH] [--db PATH] [--since 7d] [--until-ms N]
@@ -108,6 +108,7 @@ fn main() {
                         agent_ops::project::key(std::path::Path::new(&path))
                             .unwrap_or_else(|e| die(&format!("--t3-actions-for: {e}")))
                     }),
+                    opencode_db: a.opt("--opencode-db").map(PathBuf::from),
                     t3_db: a.opt("--t3-db").map(PathBuf::from),
                     prq_dir: a.opt("--prq-dir").map(PathBuf::from),
                 },
@@ -126,7 +127,11 @@ fn main() {
             if let Some(x) = a.rest.first() {
                 die(&format!("unknown argument {x}"));
             }
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(4)
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
             if let Err(e) = rt.block_on(serve(cfg)) {
                 die(&e.to_string());
             }
@@ -186,7 +191,14 @@ fn main() {
                 _ => die("sql: pass the query as one quoted argument"),
             };
             let now = agent_ops::now_ms();
-            let opts = QueryOpts { max_rows, timeout, from_ms: since.map(|s| now - s), to_ms: Some(now), bucket_ms: Some(bucket) };
+            let opts = QueryOpts {
+                max_rows,
+                timeout,
+                from_ms: since.map(|s| now - s),
+                to_ms: Some(now),
+                bucket_ms: Some(bucket),
+                ..Default::default()
+            };
             let conn = match root {
                 Some(dir) => agent_ops::query::open_project_reader(&path, &dir),
                 None => open_reader(&path),

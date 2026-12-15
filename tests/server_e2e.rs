@@ -29,7 +29,7 @@ fn query_count(ui: &str, sql: &str) -> i64 {
     v["rows"][0][0].as_i64().unwrap_or(0)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn grpc_and_http_ingest_reach_rollups_and_the_query_api() {
     let base = 20_000 + (std::process::id() % 20_000) as u16;
     let (grpc, otlp, ui) = (format!("127.0.0.1:{base}"), format!("127.0.0.1:{}", base + 1), format!("127.0.0.1:{}", base + 2));
@@ -103,10 +103,29 @@ async fn grpc_and_http_ingest_reach_rollups_and_the_query_api() {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(http(&ui3, "evil.example:80", "GET", "/api/stats", "text/plain", b"").0, 403, "foreign Host header");
+        for (term, expected) in [("test-thread", 1), ("doesn't exist", 0), ("test-thread' OR 1=1 --", 0)] {
+            let request = serde_json::json!({
+                "sql": "SELECT count(*) FROM spans WHERE session_id=:filter_thread",
+                "params": {"thread": term}
+            });
+            let (code, body) = http(&ui3, "localhost", "POST", "/api/query", "application/json", request.to_string().as_bytes());
+            assert_eq!(code, 200, "{body}");
+            assert!(body.contains(&format!("\"rows\":[[{expected}]]")), "{body}");
+        }
         let q = serde_json::json!({ "sql": "DELETE FROM events" }).to_string();
         assert_eq!(http(&ui3, "localhost", "POST", "/api/query", "application/json", q.as_bytes()).0, 400);
         assert_eq!(http(&ui3, "localhost", "POST", "/api/query", "text/plain", q.as_bytes()).0, 415, "non-JSON body cannot come from a simple cross-site form");
         assert_eq!(http(&ui3, "localhost", "GET", "/", "text/plain", b"").0, 200);
+        // Verify pre-compressed ECharts bundle serves valid gzip bytes.
+        let mut c = std::net::TcpStream::connect(&ui3).unwrap();
+        write!(c, "GET /assets/echarts.min.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut raw = Vec::new();
+        c.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr = std::str::from_utf8(&raw[..split]).unwrap().to_ascii_lowercase();
+        assert!(hdr.starts_with("http/1.1 200"), "{hdr}");
+        assert!(hdr.contains("content-encoding: gzip"), "{hdr}");
+        assert_eq!(&raw[split + 4..split + 6], &[0x1f, 0x8b]);
     })
     .await
     .unwrap();
