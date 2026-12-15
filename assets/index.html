@@ -1,75 +1,102 @@
 <!doctype html>
 <html lang="en">
-<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>agent-ops</title>
+<link rel="stylesheet" href="/assets/ui.css">
 <style>
-  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --bad:#f85149; }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.4 ui-sans-serif, -apple-system, "SF Pro Text", sans-serif; }
-  header { display:flex; gap:12px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:2; flex-wrap:wrap; }
-  header h1 { font-size:14px; margin:0 8px 0 0; font-weight:600; }
-  select, button { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:4px 8px; font:inherit; }
-  #status { color:var(--muted); margin-left:auto; font-variant-numeric:tabular-nums; }
-  main { display:grid; grid-template-columns:repeat(12, 1fr); grid-auto-rows:150px; gap:12px; padding:16px; }
-  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:flex; flex-direction:column; min-width:0; overflow:hidden; }
-  .panel h2 { font-size:12px; font-weight:500; color:var(--muted); margin:0 0 6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .body { flex:1; min-height:0; position:relative; }
-  .stat { font-size:34px; font-weight:600; font-variant-numeric:tabular-nums; }
-  .err { color:var(--bad); font-size:12px; white-space:pre-wrap; }
-  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
-  th, td { text-align:left; padding:3px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
-  th { color:var(--muted); font-weight:500; position:sticky; top:0; background:var(--panel); }
-  td.num { text-align:right; }
-  .scroll { overflow:auto; height:100%; }
-  .sparks { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:6px 12px; overflow:auto; height:100%; }
-  .spark { font-size:11px; color:var(--muted); }
-  .spark svg { display:block; width:100%; height:28px; }
-  @media (max-width: 900px) { main { grid-template-columns:repeat(6, 1fr); } .panel { grid-column: span 6 !important; } }
+#filters{display:inline-flex;gap:8px;align-items:center;flex-wrap:wrap}
+#grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-auto-rows:114px;grid-auto-flow:dense;gap:12px;margin-top:16px}
+.panel{padding:12px 14px;display:flex;flex-direction:column;min-width:0;overflow:hidden}
+.panel h2{font-size:12px;color:var(--sub);margin:0 0 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.panel h2 span{color:var(--muted);font-weight:400}
+.body{flex:1;min-height:0;position:relative}
+.stat-wrap{display:flex;align-items:center;justify-content:center;height:100%}
+.stat{font-size:clamp(22px,2.2vw,32px);font-weight:600;line-height:1}
+.stat .sfx{font-size:.58em;font-weight:500;opacity:.85;margin-left:3px}
+.gauge-wrap,.gauge-chart{position:relative;width:100%;height:100%}
+.gauge-spark{position:absolute;left:18%;right:18%;bottom:2px;height:24px;pointer-events:none;opacity:.85}
+.empty{display:flex;align-items:center;justify-content:center;height:100%;color:var(--sub);font-size:12px}
+.err{color:var(--bad);font-size:12px;white-space:pre-wrap;overflow:auto;height:100%}
+td.num{text-align:right}
+.scroll{overflow:auto;height:100%}
+.sparks{display:grid;grid-template-columns:repeat(auto-fill,minmax(102px,1fr));gap:8px;overflow:auto;height:100%;align-content:start;padding-right:2px}
+.spark{background:var(--bg);border:1px solid var(--row);border-radius:6px;padding:6px 8px 4px;display:flex;flex-direction:column;justify-content:space-between;min-height:70px}
+.spark-id{font:11px/1.2 ui-monospace,monospace;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.spark-sub{font-size:10px;line-height:1.25;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.spark-val{font-size:12px;font-weight:600;margin:2px 0 1px}
+.spark svg{display:block;width:100%;height:20px}
+.bg-list{display:flex;flex-direction:column;justify-content:center;gap:10px;height:100%;overflow:auto;padding:2px 0}
+.bg-row{display:flex;flex-direction:column;gap:4px}
+.bg-label{font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bg-track{display:flex;align-items:center;gap:10px}
+.bg-segs{display:flex;gap:2px;flex:1;height:20px}
+.bg-seg{flex:1;border-radius:2px}
+.bg-val{min-width:56px;text-align:right;font-size:17px;font-weight:600}
+@media(max-width:960px){#grid{grid-template-columns:repeat(6,minmax(0,1fr))}.panel{grid-column:span 6 !important}}
 </style>
-</head>
-<body>
+<main>
 <header>
-  <h1>agent-ops</h1>
-  <a style="color:var(--accent)" href="/traces">Traces &amp; skills</a>
-  <a style="color:var(--accent)" href="/otel">Native OTLP</a>
-  <select id="dash"></select>
-  <select id="range">
-    <option value="900000">15m</option><option value="3600000">1h</option><option value="21600000">6h</option>
-    <option value="86400000">24h</option><option value="604800000">7d</option><option value="2592000000">30d</option>
+  <a class="brand" href="/">agent-ops</a>
+  <nav class="nav" aria-label="Pages"><a href="/" aria-current="page">Dashboards</a><a href="/traces">Traces &amp; skills</a><a href="/otel">Native OTLP</a></nav>
+  <select id="dash" aria-label="Dashboard"></select>
+  <select id="range" aria-label="Time range">
+    <option value="900000">15 min</option><option value="3600000">1 hour</option><option value="21600000">6 hours</option>
+    <option value="86400000">24 hours</option><option value="604800000">7 days</option><option value="2592000000">30 days</option>
+  </select>
+  <div id="filters"></div>
+  <select id="interval" aria-label="Refresh interval">
+    <option value="0">Manual</option><option value="5">5s</option><option value="10">10s</option>
+    <option value="15">15s</option><option value="30">30s</option><option value="60">60s</option>
   </select>
   <button id="refresh">Refresh</button>
-  <span id="status"></span>
+  <span id="status" class="status" role="status"></span>
 </header>
-<main id="grid"></main>
+<div id="grid"></div>
+</main>
 <script src="/assets/echarts.min.js"></script>
 <script>
 "use strict";
 const $ = (s) => document.querySelector(s);
-const PALETTE = ["#58a6ff","#3fb950","#d29922","#bc8cff","#ff7b72","#39c5cf","#e3b341","#8b949e"];
+const PALETTE = ["#e3b341", "#79c0ff", "#56d4b2", "#bc8cff", "#ff928c", "#3fb950", "#9baabd"];
+const COLORS = { amber:"#e3b341", cyan:"#56d4b2", green:"#56d4b2", purple:"#bc8cff", blue:"#79c0ff", red:"#ff928c", teal:"#56d4b2" };
 const BUCKETS = [60e3, 300e3, 900e3, 3600e3, 21600e3, 86400e3];
 const RANGE_MS = { "15m":900e3, "1h":3600e3, "6h":21600e3, "24h":86400e3, "7d":604800e3, "30d":2592000e3 };
-let dash = null, charts = new Map(), timer = null;
+let dash = null, charts = new Map(), timer = null, filterState = {}, runId = 0;
 
-function bucketFor(range) { return BUCKETS.find((b) => range / b <= 120) || BUCKETS[BUCKETS.length - 1]; }
-function fmt(v, unit) {
-  if (v === null || v === undefined) return "–";
-  if (typeof v !== "number") return String(v);
-  if (unit === "usd") return "$" + v.toFixed(v >= 100 ? 0 : 2);
-  if (unit === "percent") return v.toFixed(1) + "%";
-  if (unit === "ms") return v >= 1000 ? (v / 1000).toFixed(1) + "s" : Math.round(v) + "ms";
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
+const bucketFor = (range) => BUCKETS.find((b) => range / b <= 120) || BUCKETS[BUCKETS.length - 1];
+const colorOf = (c) => COLORS[c] || (c && /^#[0-9a-f]{3,8}$/i.test(c) ? c : "#e6edf3");
+const shortModel = (m) => String(m || "").replace(/^claude-/, "");
+
+function fmtParts(v, unit) {
+  if (v === null || v === undefined || Number.isNaN(v)) return ["–", ""];
+  if (typeof v !== "number") return [String(v), ""];
+  if (unit === "usd") {
+    if (Math.abs(v) >= 1e3) return ["$" + (v / 1e3).toFixed(2), "K"];
+    return ["$" + v.toFixed(v >= 100 ? 0 : 2), ""];
+  }
+  if (unit === "percent") return [v >= 10 || Number.isInteger(v) ? Math.round(v) + "%" : v.toFixed(1) + "%", ""];
+  if (unit === "ms") return v >= 1000 ? [(v / 1000).toFixed(1), "s"] : [String(Math.round(v)), "ms"];
+  if (unit === "tok_s") return [v.toFixed(1), ""];
   const a = Math.abs(v);
-  if (a >= 1e9) return (v / 1e9).toFixed(1) + "B";
-  if (a >= 1e6) return (v / 1e6).toFixed(1) + "M";
-  if (a >= 1e4) return (v / 1e3).toFixed(1) + "k";
-  return Number.isInteger(v) ? String(v) : v.toFixed(2);
+  if (a >= 1e9) return [(v / 1e9).toFixed(1), "B"];
+  if (a >= 1e6) return [a >= 1e8 ? Math.round(v / 1e6).toString() : (v / 1e6).toFixed(1), "Mil"];
+  if (a >= 1e4) return [a >= 1e5 ? Math.round(v / 1e3).toString() : (v / 1e3).toFixed(1), "K"];
+  return [Number.isInteger(v) ? String(v) : v.toFixed(1), ""];
+}
+function fmt(v, unit) {
+  const [n, s] = fmtParts(v, unit);
+  return s ? n + (unit === "usd" ? s : " " + s) : n;
 }
 
-async function query(sql, range) {
+async function query(sql, range, params = {}) {
   const to = Date.now();
-  const r = await fetch("/api/query", { method:"POST", headers:{ "content-type":"application/json" },
-    body: JSON.stringify({ sql, from_ms: to - range, to_ms: to, bucket_ms: bucketFor(range) }) });
+  const r = await fetch("/api/query", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sql, params, from_ms: to - range, to_ms: to, bucket_ms: bucketFor(range) }),
+  });
   const j = await r.json();
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
@@ -77,18 +104,24 @@ async function query(sql, range) {
 
 function chart(el, id) {
   let c = charts.get(id);
-  if (!c || c.getDom() !== el) { c = echarts.init(el, null, { renderer: "svg" }); charts.set(id, c); }
+  if (!c || c.getDom() !== el) { c?.dispose(); c = echarts.init(el, null, { renderer: "svg" }); charts.set(id, c); }
   return c;
 }
 
-const base = { backgroundColor: "transparent", color: PALETTE, textStyle: { color: "#e6edf3" },
-  grid: { left: 48, right: 12, top: 24, bottom: 24 }, tooltip: { trigger: "axis" } };
-const axis = { axisLine: { lineStyle: { color: "#30363d" } }, splitLine: { lineStyle: { color: "#21262d" } }, axisLabel: { color: "#8b949e" } };
+const base = {
+  backgroundColor: "transparent", color: PALETTE,
+  textStyle: { color: "#e6edf3", fontFamily: "-apple-system, BlinkMacSystemFont, system-ui, sans-serif" },
+  grid: { left: 46, right: 12, top: 10, bottom: 38 },
+  tooltip: { trigger: "axis", backgroundColor: "#161b22", borderColor: "#30363d", textStyle: { color: "#e6edf3", fontSize: 12 } },
+};
+const axis = {
+  axisLine: { lineStyle: { color: "#30363d" } },
+  splitLine: { lineStyle: { color: "#242d39" } },
+  axisLabel: { color: "#9baabd", fontSize: 11 },
+};
 
-// Line/area input: (t, series, value) rows, or (t, col1, col2, ...) with one series per column.
 function timeSeries(res) {
-  const cols = res.columns, rows = res.rows;
-  const out = new Map();
+  const cols = res.columns, rows = res.rows, out = new Map();
   if (cols.length === 3 && rows.some((r) => typeof r[1] === "string")) {
     for (const [t, s, v] of rows) { const k = s || "(none)"; if (!out.has(k)) out.set(k, []); out.get(k).push([t, v]); }
   } else {
@@ -97,59 +130,207 @@ function timeSeries(res) {
   return out;
 }
 
+function segColor(frac) {
+  const stops = [[107,173,231], [86,212,178], [227,179,65], [255,146,140]];
+  const p = Math.max(0, Math.min(1, frac)) * (stops.length - 1);
+  const i = Math.min(stops.length - 2, Math.floor(p)), t = p - i;
+  const rgb = [0, 1, 2].map((c) => Math.round(stops[i][c] + (stops[i + 1][c] - stops[i][c]) * t));
+  return `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+}
+
+function miniSvg(pts, from, range, stroke) {
+  if (!pts.length) return "";
+  const max = Math.max(1e-6, ...pts.map((x) => x[1]));
+  const coords = pts.map(([t, v]) => [(((t - from) / Math.max(1, range)) * 100), (22 - (v / max) * 19)]);
+  const line = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const fill = `${coords[0][0].toFixed(1)},23 ${line} ${coords[coords.length - 1][0].toFixed(1)},23`;
+  return `<svg viewBox="0 0 100 24" preserveAspectRatio="none"><polygon fill="${stroke}" fill-opacity=".22" points="${fill}"/><polyline fill="none" stroke="${stroke}" stroke-width="1.4" vector-effect="non-scaling-stroke" points="${line}"/></svg>`;
+}
+
 const render = {
-  stat(el, p, res) { el.innerHTML = `<div class="stat">${fmt(res.rows[0]?.[0], p.unit)}</div>`; },
+  stat(el, p, res) {
+    const [n, sfx] = fmtParts(res.rows[0]?.[0], p.unit);
+    const col = colorOf(p.color);
+    el.innerHTML = `<div class="stat-wrap"><div class="stat" style="color:${col}">${esc(n)}${sfx ? `<span class="sfx">${esc(sfx)}</span>` : ""}</div></div>`;
+  },
   gauge(el, p, res, id) {
-    const v = Number(res.rows[0]?.[0] || 0);
-    const max = p.max || Math.max(10, Math.pow(10, Math.ceil(Math.log10(v + 1))));
-    chart(el, id).setOption({ ...base, series: [{ type: "gauge", min: 0, max, radius: "95%", center: ["50%", "62%"],
-      startAngle: 200, endAngle: -20, progress: { show: true, width: 10 }, axisLine: { lineStyle: { width: 10, color: [[1, "#21262d"]] } },
-      axisTick: { show: false }, splitLine: { show: false }, axisLabel: { show: false }, pointer: { show: false },
-      detail: { valueAnimation: false, fontSize: 22, offsetCenter: [0, "10%"], color: "#e6edf3", formatter: (x) => fmt(x, p.unit) },
-      data: [{ value: v }] }] }, true);
+    const raw = res.rows[0]?.[0];
+    const hasVal = raw !== null && raw !== undefined;
+    const v = hasVal ? Number(raw) : 0;
+    const pts = res.columns.length >= 3 ? res.rows.filter((r) => r[1] != null).map((r) => [Number(r[1]), Number(r[2]) || 0]) : [];
+    const peak = pts.length ? Math.max(...pts.map((x) => x[1])) : v;
+    const max = p.max || Math.max(10, Math.pow(10, Math.ceil(Math.log10(Math.max(v, peak) + 1))));
+    let wrap = el.querySelector(".gauge-chart");
+    if (!wrap) {
+      el.innerHTML = `<div class="gauge-wrap"><div class="gauge-chart"></div><div class="gauge-spark"></div></div>`;
+      wrap = el.querySelector(".gauge-chart");
+    }
+    const thresholds = p.color === "thresholds";
+    const arcColor = thresholds
+      ? new echarts.graphic.LinearGradient(0, 1, 1, 0, [{ offset: 0, color: "#ff928c" }, { offset: 0.5, color: "#e3b341" }, { offset: 1, color: "#56d4b2" }])
+      : new echarts.graphic.LinearGradient(0, 1, 1, 0, [{ offset: 0, color: "#6bade7" }, { offset: 0.55, color: "#56d4b2" }, { offset: 1, color: "#3fb950" }]);
+    chart(wrap, id).setOption({
+      backgroundColor: "transparent",
+      series: [{
+        type: "gauge", min: 0, max, radius: "92%", center: ["50%", "57%"],
+        startAngle: 210, endAngle: -30,
+        progress: { show: hasVal, width: thresholds ? 12 : 16, roundCap: true, itemStyle: { color: arcColor } },
+        axisLine: { roundCap: true, lineStyle: { width: thresholds ? 12 : 16, color: [[1, "#242d39"]] } },
+        axisTick: { show: false }, splitLine: { show: false }, axisLabel: { show: false }, pointer: { show: false },
+        detail: {
+          valueAnimation: false, fontSize: thresholds ? 22 : 28, fontWeight: 600, offsetCenter: [0, pts.length ? "-2%" : "8%"],
+          color: "#e6edf3", formatter: () => (hasVal ? fmt(v, p.unit) : "–"),
+        },
+        data: [{ value: v }],
+      }],
+    }, true);
+    const sp = el.querySelector(".gauge-spark");
+    if (pts.length > 1) {
+      const range = Number($("#range").value), to = Date.now();
+      sp.innerHTML = miniSvg(pts, to - range, range, "#56d4b2");
+    } else {
+      sp.innerHTML = "";
+    }
   },
   line(el, p, res, id, area) {
-    const s = [...timeSeries(res)].map(([name, data]) => ({ name, type: "line", data, showSymbol: false, smooth: true,
-      stack: p.stack ? "all" : undefined, areaStyle: area ? { opacity: 0.25 } : undefined, lineStyle: { width: 1.5 } }));
-    chart(el, id).setOption({ ...base, legend: { show: s.length > 1, textStyle: { color: "#8b949e" }, top: 0, type: "scroll" },
-      xAxis: { type: "time", ...axis }, yAxis: { type: "value", ...axis, axisLabel: { color: "#8b949e", formatter: (x) => fmt(x, p.unit) } }, series: s }, true);
+    const entries = [...timeSeries(res)];
+    const dual = p.dual_axis && entries.length >= 2;
+    const areaColors = dual ? ["#56d4b2", "#e3b341"] : ["#e3b341", "#bc8cff", "#56d4b2", "#79c0ff", "#ff928c"];
+    const s = entries.map(([name, data], i) => {
+      const col = areaColors[i % areaColors.length];
+      const right = dual && i === 1;
+      return {
+        name, type: "line", data, yAxisIndex: right ? 1 : 0,
+        showSymbol: data.length === 1, smooth: dual ? false : 0.2,
+        stack: p.stack ? "all" : undefined,
+        itemStyle: { color: col },
+        lineStyle: { width: 1.5, type: right ? "dashed" : "solid", color: col },
+        areaStyle: area && !right ? { opacity: dual ? 0.45 : 0.14, color: col } : undefined,
+      };
+    });
+    const yAxes = [{ type: "value", ...axis, axisLabel: { color: "#9baabd", fontSize: 11, formatter: (x) => fmt(x, p.unit) } }];
+    if (dual) yAxes.push({ type: "value", ...axis, splitLine: { show: false }, axisLabel: { color: "#9baabd", fontSize: 11, formatter: (x) => fmt(x, p.unit) } });
+    chart(el, id).setOption({
+      ...base,
+      grid: { left: 48, right: dual ? 48 : 12, top: 8, bottom: s.length > 1 ? 42 : 24 },
+      legend: { show: s.length > 1, left: 6, bottom: 0, itemWidth: 12, itemHeight: 3, textStyle: { color: "#9baabd", fontSize: 11 }, type: "scroll" },
+      xAxis: { type: "time", ...axis },
+      yAxis: yAxes,
+      series: s,
+    }, true);
   },
   area(el, p, res, id) { render.line(el, p, res, id, true); },
   bar(el, p, res, id) {
     const labels = res.rows.map((r) => String(r[0]));
     const s = res.columns.slice(1).map((name, i) => ({ name, type: "bar", data: res.rows.map((r) => r[i + 1]), stack: p.stack ? "all" : undefined }));
-    chart(el, id).setOption({ ...base, legend: { show: s.length > 1, textStyle: { color: "#8b949e" }, top: 0 },
-      xAxis: { type: "category", data: labels, ...axis }, yAxis: { type: "value", ...axis }, series: s }, true);
+    chart(el, id).setOption({
+      ...base,
+      grid: { left: 48, right: 12, top: 10, bottom: s.length > 1 ? 42 : 24 },
+      legend: { show: s.length > 1, left: 6, bottom: 0, textStyle: { color: "#9baabd", fontSize: 11 } },
+      xAxis: { type: "category", data: labels, ...axis },
+      yAxis: { type: "value", ...axis },
+      series: s,
+    }, true);
+  },
+  bargauge(el, p, res) {
+    charts.get(el.id)?.dispose(); charts.delete(el.id);
+    if (!res.rows.length) { el.innerHTML = '<div class="empty">No data in this range</div>'; return; }
+    const max = Math.max(1e-6, ...res.rows.map((r) => Number(r[1]) || 0));
+    const N = 36;
+    const rows = res.rows.map(([label, raw]) => {
+      const v = Number(raw) || 0;
+      const lit = Math.max(v > 0 ? 1 : 0, Math.round((v / max) * N));
+      let segs = "";
+      for (let i = 0; i < N; i++) {
+        const col = segColor(i / (N - 1));
+        segs += `<span class="bg-seg" style="background:${col};opacity:${i < lit ? 0.92 : 0.14}"></span>`;
+      }
+      const valCol = segColor(Math.max(0, lit - 1) / (N - 1));
+      return `<div class="bg-row"><div class="bg-label" title="${esc(label)}">${esc(label)}</div>` +
+        `<div class="bg-track"><div class="bg-segs">${segs}</div><div class="bg-val" style="color:${valCol}">${esc(fmt(v, p.unit))}</div></div></div>`;
+    });
+    el.innerHTML = `<div class="bg-list">${rows.join("")}</div>`;
   },
   donut(el, p, res, id) {
-    chart(el, id).setOption({ ...base, tooltip: { trigger: "item", valueFormatter: (x) => fmt(x, p.unit) },
-      legend: { orient: "vertical", right: 0, top: "middle", textStyle: { color: "#8b949e" } },
-      series: [{ type: "pie", radius: ["50%", "75%"], center: ["35%", "50%"], label: { show: false },
-        data: res.rows.map((r) => ({ name: String(r[0]), value: r[1] })) }] }, true);
+    const byName = new Map(res.rows.map((r) => [String(r[0]), Number(r[1]) || 0]));
+    chart(el, id).setOption({
+      ...base,
+      tooltip: { trigger: "item", backgroundColor: "#161b22", borderColor: "#30363d", textStyle: { color: "#e6edf3", fontSize: 12 }, valueFormatter: (x) => fmt(x, p.unit) },
+      legend: {
+        orient: "vertical", right: 2, top: "middle", itemWidth: 10, itemHeight: 4,
+        textStyle: { color: "#9baabd", fontSize: 11 },
+        formatter: (name) => `${shortModel(name)}  ${fmt(byName.get(name), p.unit)}`,
+      },
+      series: [{
+        type: "pie", radius: ["48%", "74%"], center: ["30%", "50%"],
+        label: { show: true, position: "inside", color: "#0d1117", fontWeight: 600, fontSize: 10, formatter: (d) => d.percent >= 5 ? d.percent.toFixed(1) + "%" : "" },
+        labelLine: { show: false },
+        data: res.rows.map((r) => ({ name: String(r[0]), value: r[1] })),
+      }],
+    }, true);
   },
   table(el, p, res) {
     const head = res.columns.map((c) => `<th>${esc(c)}</th>`).join("");
-    const body = res.rows.map((r) => "<tr>" + r.map((v) => typeof v === "number" ? `<td class="num">${fmt(v)}</td>` : `<td>${esc(v ?? "")}</td>`).join("") + "</tr>").join("");
+    const traceCol = res.columns.indexOf("trace_id");
+    const body = res.rows.map((r) => "<tr>" + r.map((v, idx) => {
+      if (typeof v === "number") return `<td class="num">${fmt(v)}</td>`;
+      if (idx === traceCol && typeof v === "string" && /^[0-9a-f]{32}$/.test(v)) return `<td><a href="/traces#${v}">${v.slice(0, 10)}</a></td>`;
+      return `<td>${esc(v ?? "")}</td>`;
+    }).join("") + "</tr>").join("");
     el.innerHTML = `<div class="scroll"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
   },
-  // (series, t, value) rows drawn as small inline SVG lines: much lighter than one chart per series.
   sparklines(el, p, res) {
+    const hasSub = res.columns.length >= 4;
     const by = new Map();
-    for (const [s, t, v] of res.rows) { if (!by.has(s)) by.set(s, []); by.get(s).push([t, Number(v) || 0]); }
-    const to = Date.now(), range = currentRange(), from = to - range;
-    const cells = [...by].map(([s, pts], i) => {
-      const max = Math.max(1, ...pts.map((x) => x[1]));
-      const line = pts.map(([t, v]) => `${(((t - from) / range) * 100).toFixed(2)},${(28 - (v / max) * 26).toFixed(2)}`).join(" ");
-      const last = pts[pts.length - 1]?.[1] ?? 0;
-      return `<div class="spark"><div>${esc(String(s).slice(0, 18))} · ${fmt(last)}</div>
-        <svg viewBox="0 0 100 28" preserveAspectRatio="none"><polyline fill="none" stroke="${PALETTE[i % PALETTE.length]}" stroke-width="1.2" vector-effect="non-scaling-stroke" points="${line}"/></svg></div>`;
+    for (const r of res.rows) {
+      const s = String(r[0]), sub = hasSub ? String(r[1] ?? "") : "", t = Number(hasSub ? r[2] : r[1]), v = Number(hasSub ? r[3] : r[2]) || 0;
+      if (!by.has(s)) by.set(s, { sub, pts: [] });
+      by.get(s).pts.push([t, v]);
+    }
+    const to = Date.now(), range = Number($("#range").value), from = to - range, bucket = bucketFor(range);
+    const items = [...by].map(([s, info]) => {
+      const lastPt = info.pts[info.pts.length - 1];
+      const live = lastPt && to - lastPt[0] <= bucket * 2.5;
+      const cur = live ? lastPt[1] : 0;
+      const peak = Math.max(0, ...info.pts.map((x) => x[1]));
+      return { s, sub: info.sub, pts: info.pts, cur, peak, lastT: lastPt ? lastPt[0] : 0 };
+    }).sort((a, b) => (b.cur - a.cur) || (b.lastT - a.lastT));
+    const cells = items.map((it) => {
+      const col = it.cur >= 80 ? "#e3b341" : it.cur >= 20 ? "#56d4b2" : it.cur > 0 ? "#79c0ff" : "#566374";
+      const valText = p.unit === "tok_s" ? `${it.cur.toFixed(1)} t/s` : fmt(it.cur, p.unit);
+      return `<div class="spark" title="${esc(it.s)}${it.sub ? " · " + esc(it.sub) : ""} · peak ${fmt(it.peak, p.unit)}">` +
+        `<div><div class="spark-id">${esc(it.s.slice(0, 10))}</div>` +
+        `${it.sub ? `<div class="spark-sub">${esc(shortModel(it.sub))}</div>` : ""}` +
+        `<div class="spark-val" style="color:${col}">${esc(valText)}</div></div>` +
+        `${miniSvg(it.pts, from, range, col)}</div>`;
     });
-    el.innerHTML = `<div class="sparks">${cells.join("") || '<span class="spark">no sessions in range</span>'}</div>`;
+    el.innerHTML = cells.length ? `<div class="sparks">${cells.join("")}</div>` : '<div class="empty">No active sessions in this range</div>';
   },
 };
 
-function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c])); }
-function currentRange() { return Number($("#range").value); }
+async function loadFilters() {
+  const box = $("#filters");
+  box.innerHTML = "";
+  const next = {};
+  const range = Number($("#range").value);
+  for (const f of dash.filters || []) {
+    const prev = filterState[f.name] || "";
+    const sel = document.createElement("select");
+    sel.setAttribute("aria-label", f.label);
+    sel.append(new Option(`All ${f.label.toLowerCase()}s`, ""));
+    try {
+      const res = await query(f.sql, range);
+      for (const row of res.rows) {
+        if (row[0] !== null && row[0] !== "") sel.append(new Option(String(row[0]), String(row[0])));
+      }
+    } catch {}
+    if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+    next[f.name] = sel.value;
+    sel.onchange = () => { filterState[f.name] = sel.value; refresh(false); };
+    box.append(sel);
+  }
+  filterState = next;
+}
 
 function layout() {
   for (const c of charts.values()) c.dispose();
@@ -158,37 +339,59 @@ function layout() {
   grid.innerHTML = "";
   dash.panels.forEach((p, i) => {
     const d = document.createElement("section");
-    d.className = "panel";
+    d.className = "panel box";
     d.style.gridColumn = `span ${p.w}`;
     d.style.gridRow = `span ${p.h}`;
-    d.innerHTML = `<h2 title="${esc(p.sql)}">${esc(p.title)}</h2><div class="body" id="p${i}"></div>`;
+    const sub = p.subtitle ? ` <span>· ${esc(p.subtitle)}</span>` : "";
+    d.innerHTML = `<h2 title="${esc(p.sql)}">${esc(p.title)}${sub}</h2><div class="body" id="p${i}"></div>`;
     grid.appendChild(d);
   });
 }
 
-async function refresh() {
+async function refresh(reloadFilters = true) {
   if (!dash || document.hidden) return;
-  const range = currentRange(), t0 = performance.now();
+  const ticket = ++runId;
+  const range = Number($("#range").value), t0 = performance.now();
+  if (reloadFilters && dash.filters?.length) await loadFilters();
+  if (ticket !== runId) return;
   let failed = 0;
-  // Sequential on purpose: the server runs two readers, and panels are cheap rollup reads.
   for (let i = 0; i < dash.panels.length; i++) {
     const p = dash.panels[i], el = $("#p" + i);
-    try { render[p.type](el, p, await query(p.sql, range), "p" + i); }
-    catch (e) { failed++; charts.get("p" + i)?.dispose(); charts.delete("p" + i); el.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+    try {
+      const res = await query(p.sql, range, filterState);
+      if (ticket !== runId || !el?.isConnected) return;
+      const id = "p" + i;
+      if (!res.rows.length && ["area", "line", "bar", "donut"].includes(p.type)) {
+        charts.get(id)?.dispose(); charts.delete(id);
+        el.innerHTML = '<div class="empty">No data in this range</div>';
+      } else {
+        if (!charts.has(id) && p.type !== "gauge") el.replaceChildren();
+        render[p.type](el, p, res, id);
+      }
+    } catch (e) {
+      if (ticket !== runId || !el?.isConnected) return;
+      failed++;
+      charts.get("p" + i)?.dispose(); charts.delete("p" + i);
+      el.innerHTML = `<div class="err">${esc(e.message)}</div>`;
+    }
   }
-  $("#status").textContent = `${new Date().toLocaleTimeString()} · ${Math.round(performance.now() - t0)} ms${failed ? ` · ${failed} failed` : ""}`;
+  $("#status").textContent = `Updated ${new Date().toLocaleTimeString()} · ${Math.round(performance.now() - t0)} ms${failed ? ` · ${failed} failed` : ""}`;
 }
 
 function schedule() {
   clearInterval(timer);
-  timer = setInterval(refresh, (dash?.refresh_s || 15) * 1000);
+  const s = Number($("#interval").value);
+  if (s > 0) timer = setInterval(() => refresh(false), s * 1000);
 }
 
 async function load(id) {
   dash = await (await fetch("/api/dashboards/" + encodeURIComponent(id))).json();
+  filterState = {};
   if (RANGE_MS[dash.range]) $("#range").value = String(RANGE_MS[dash.range]);
+  const defInt = String(dash.refresh_s || 15);
+  $("#interval").value = [...$("#interval").options].some((o) => o.value === defInt) ? defInt : "15";
   try { localStorage.setItem("agent-ops.dash", id); } catch {}
-  layout(); schedule(); refresh();
+  layout(); schedule(); refresh(true);
 }
 
 (async () => {
@@ -198,12 +401,12 @@ async function load(id) {
   const id = list.some((d) => d.id === saved) ? saved : list[0]?.id;
   $("#dash").value = id;
   $("#dash").onchange = (e) => load(e.target.value);
-  $("#range").onchange = refresh;
-  $("#refresh").onclick = refresh;
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+  $("#range").onchange = () => refresh(true);
+  $("#interval").onchange = schedule;
+  $("#refresh").onclick = () => refresh(true);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(false); });
   window.addEventListener("resize", () => charts.forEach((c) => c.resize()));
   if (id) load(id);
 })();
 </script>
-</body>
 </html>

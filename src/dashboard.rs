@@ -12,6 +12,7 @@ pub enum PanelType {
     Line,
     Area,
     Bar,
+    Bargauge,
     Donut,
     Table,
     Sparklines,
@@ -32,8 +33,18 @@ fn default_range() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Filter {
+    pub name: String,
+    pub label: String,
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Panel {
     pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
     #[serde(rename = "type")]
     pub kind: PanelType,
     pub sql: String,
@@ -46,7 +57,11 @@ pub struct Panel {
     #[serde(default)]
     pub max: Option<f64>,
     #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
     pub stack: bool,
+    #[serde(default)]
+    pub dual_axis: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +74,8 @@ pub struct Dashboard {
     pub refresh_s: u32,
     #[serde(default = "default_range")]
     pub range: String,
+    #[serde(default)]
+    pub filters: Vec<Filter>,
     pub panels: Vec<Panel>,
 }
 
@@ -72,7 +89,10 @@ pub fn parse(id: &str, yaml: &str) -> Result<Dashboard, String> {
     Ok(d)
 }
 
-const BUILTIN: [(&str, &str); 1] = [("overview", include_str!("../dashboards/overview.yaml"))];
+const BUILTIN: [(&str, &str); 2] = [
+    ("overview", include_str!("../dashboards/overview.yaml")),
+    ("t3", include_str!("../dashboards/t3.yaml")),
+];
 
 pub fn builtin() -> Vec<Dashboard> {
     BUILTIN.iter().map(|(id, y)| parse(id, y).expect("built-in dashboard parses")).collect()

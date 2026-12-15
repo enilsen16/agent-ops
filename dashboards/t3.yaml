@@ -1,0 +1,47 @@
+title: T3 activity
+refresh_s: 30
+range: 6h
+panels:
+  - title: Provider turns per interval
+    type: line
+    w: 6
+    h: 2
+    sql: |
+      SELECT (bucket_ms / :bucket) * :bucket AS t, sum(value) AS total
+      FROM metric_minute
+      WHERE service = 't3code-server' AND name = 't3_provider_turns_total'
+        AND bucket_ms BETWEEN :from AND :to
+      GROUP BY t ORDER BY t
+
+  - title: RPC requests per interval
+    type: line
+    w: 6
+    h: 2
+    sql: |
+      SELECT (bucket_ms / :bucket) * :bucket AS t, sum(value) AS total
+      FROM metric_minute
+      WHERE service = 't3code-server' AND name = 't3_rpc_requests_total'
+        AND bucket_ms BETWEEN :from AND :to
+      GROUP BY t ORDER BY t
+
+  - title: Git commands per interval
+    type: line
+    w: 6
+    h: 2
+    sql: |
+      SELECT (bucket_ms / :bucket) * :bucket AS t, sum(value) AS total
+      FROM metric_minute
+      WHERE service = 't3code-server' AND name = 't3_git_commands_total'
+        AND bucket_ms BETWEEN :from AND :to
+      GROUP BY t ORDER BY t
+
+  - title: Orchestration commands per interval
+    type: line
+    w: 6
+    h: 2
+    sql: |
+      SELECT (bucket_ms / :bucket) * :bucket AS t, sum(value) AS total
+      FROM metric_minute
+      WHERE service = 't3code-server' AND name = 't3_orchestration_commands_total'
+        AND bucket_ms BETWEEN :from AND :to
+      GROUP BY t ORDER BY t

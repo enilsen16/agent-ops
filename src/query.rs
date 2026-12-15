@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 pub struct QueryOpts {
     pub max_rows: usize,
+    pub max_bytes: usize,
     pub timeout: Duration,
     pub from_ms: Option<i64>,
     pub to_ms: Option<i64>,
@@ -18,7 +19,14 @@ pub struct QueryOpts {
 
 impl Default for QueryOpts {
     fn default() -> Self {
-        QueryOpts { max_rows: 10_000, timeout: Duration::from_secs(5), from_ms: None, to_ms: None, bucket_ms: None }
+        QueryOpts {
+            max_rows: 10_000,
+            max_bytes: 16 * 1024 * 1024,
+            timeout: Duration::from_secs(5),
+            from_ms: None,
+            to_ms: None,
+            bucket_ms: None,
+        }
     }
 }
 
@@ -94,6 +102,7 @@ fn reader(path: &Path, project: Option<String>) -> rusqlite::Result<Connection> 
     // Not SQLITE_OPEN_READ_ONLY: a read-only handle cannot open a WAL database whose -shm file is
     // gone. query_only and the authorizer stop writes instead.
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.execute_batch("PRAGMA busy_timeout=2000; PRAGMA mmap_size=0; PRAGMA temp_store=FILE; PRAGMA cache_size=-512;")?;
     if let Some(key) = project {
         conn.execute_batch("CREATE TEMP TABLE scope(key TEXT NOT NULL)")?;
         conn.execute("INSERT INTO scope VALUES (?)", [key])?;
@@ -124,9 +133,19 @@ fn reader(path: &Path, project: Option<String>) -> rusqlite::Result<Connection> 
                 session_id IN (SELECT session_id FROM project_runs))"))?;
         }
     }
-    conn.execute_batch("PRAGMA query_only=1; PRAGMA busy_timeout=2000; PRAGMA mmap_size=0;")?;
+    conn.execute_batch("PRAGMA query_only=1;")?;
     conn.authorizer(Some(authorize));
     Ok(conn)
+}
+
+fn value_bytes(v: &ValueRef<'_>) -> usize {
+    match v {
+        ValueRef::Null => 4,
+        ValueRef::Integer(_) => 8,
+        ValueRef::Real(_) => 12,
+        ValueRef::Text(t) => t.len() + 2,
+        ValueRef::Blob(_) => 16,
+    }
 }
 
 fn to_json(v: ValueRef<'_>) -> serde_json::Value {
@@ -140,16 +159,36 @@ fn to_json(v: ValueRef<'_>) -> serde_json::Value {
 }
 
 pub fn run(conn: &Connection, sql: &str, o: &QueryOpts) -> Result<QueryResult, QueryError> {
+    run_with_params(conn, sql, o, &Default::default())
+}
+
+pub(crate) fn run_with_params(
+    conn: &Connection,
+    sql: &str,
+    o: &QueryOpts,
+    params: &std::collections::HashMap<String, String>,
+) -> Result<QueryResult, QueryError> {
     let started = Instant::now();
     let deadline = started + o.timeout;
     conn.progress_handler(2_000, Some(move || Instant::now() > deadline));
-    let out = run_inner(conn, sql, o, started);
+    let out = run_inner(conn, sql, o, started, params);
     conn.progress_handler(0, None::<fn() -> bool>);
     out
 }
 
-fn run_inner(conn: &Connection, sql: &str, o: &QueryOpts, started: Instant) -> Result<QueryResult, QueryError> {
-    let mut st = conn.prepare(sql)?;
+fn run_inner(
+    conn: &Connection,
+    sql: &str,
+    o: &QueryOpts,
+    started: Instant,
+    params: &std::collections::HashMap<String, String>,
+) -> Result<QueryResult, QueryError> {
+    use rusqlite::fallible_iterator::FallibleIterator;
+    let mut batch = rusqlite::Batch::new(conn, sql);
+    let mut st = batch.next()?.ok_or_else(|| QueryError::Sql("empty query".into()))?;
+    if batch.next()?.is_some() {
+        return Err(QueryError::Denied("expected one statement".into()));
+    }
     if !st.readonly() {
         return Err(QueryError::Denied("statement writes".into()));
     }
@@ -159,10 +198,17 @@ fn run_inner(conn: &Connection, sql: &str, o: &QueryOpts, started: Instant) -> R
             st.raw_bind_parameter(idx, val)?;
         }
     }
+    for (key, value) in params {
+        let name = format!(":filter_{key}");
+        if let Some(idx) = st.parameter_index(&name)? {
+            st.raw_bind_parameter(idx, value)?;
+        }
+    }
     let columns: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
     let n = columns.len();
     let mut rows = Vec::new();
     let mut truncated = false;
+    let mut approx_bytes = 0usize;
     let mut it = st.raw_query();
     while let Some(row) = it.next()? {
         if rows.len() >= o.max_rows {
@@ -170,9 +216,17 @@ fn run_inner(conn: &Connection, sql: &str, o: &QueryOpts, started: Instant) -> R
             break;
         }
         let mut out = Vec::with_capacity(n);
+        let mut row_bytes = 2usize;
         for c in 0..n {
-            out.push(to_json(row.get_ref(c)?));
+            let v = row.get_ref(c)?;
+            row_bytes += value_bytes(&v) + 1;
+            out.push(to_json(v));
         }
+        if o.max_bytes > 0 && !rows.is_empty() && approx_bytes + row_bytes > o.max_bytes {
+            truncated = true;
+            break;
+        }
+        approx_bytes += row_bytes;
         rows.push(out);
     }
     Ok(QueryResult { columns, rows, truncated, elapsed_ms: started.elapsed().as_millis() as u64 })

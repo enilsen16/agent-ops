@@ -1,0 +1,34 @@
+:root{
+  color-scheme:dark;
+  --bg:#0d1117; --panel:#161b22; --line:#30363d; --row:#242d39; --hover:#192839;
+  --txt:#e6edf3; --sub:#9baabd; --muted:#6e7d91;
+  --blue:#79c0ff; --mint:#56d4b2; --amber:#e3b341; --purple:#bc8cff; --bad:#ff928c;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:13px/1.55 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1560px;margin:auto;padding:20px 3vw}
+header,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{padding-bottom:14px;border-bottom:1px solid var(--line)}
+.brand{font-size:15px;font-weight:700;color:var(--txt);margin-right:4px}
+.brand:hover{text-decoration:none}
+.nav{display:inline-flex;align-items:center;gap:4px;margin-right:6px;padding-right:10px;border-right:1px solid var(--line)}
+.nav a{padding:4px 9px;border-radius:6px;color:var(--sub);font-weight:500}
+.nav a:hover{color:var(--txt);background:var(--panel);text-decoration:none}
+.nav a[aria-current="page"]{color:var(--txt);background:var(--panel);border:1px solid var(--line)}
+a,button{color:var(--blue);cursor:pointer;text-decoration:none}
+a:hover,button:hover{text-decoration:underline}
+h1,h2,p{margin:0}
+h2{font-size:15px;font-weight:600}
+button,input,select{font:inherit;background:var(--panel);color:var(--txt);padding:5px 9px;border:1px solid var(--line);border-radius:6px}
+button{color:var(--blue)}
+button:hover,select:hover,input:hover{border-color:#444e5b}
+.status{margin-left:auto;color:var(--sub);font-size:12px}
+small,p,.sub{color:var(--sub);font-size:12px}
+.box{border:1px solid var(--line);border-radius:8px;overflow:auto;background:var(--panel)}
+table{border-collapse:collapse;width:100%;white-space:nowrap}
+th,td{padding:7px 12px;text-align:left;border-bottom:1px solid var(--row)}
+th{font-size:12px;color:var(--sub);font-weight:500;background:var(--panel);position:sticky;top:0;z-index:1}
+tr:last-child td{border:0}
+tbody tr:hover,.selected{background:var(--hover)}
+.bad,.error{color:var(--bad)}.good{color:var(--mint)}.active{color:var(--blue)}
+@media(max-width:960px){main{padding:12px}.nav{border-right:0;padding-right:0}}

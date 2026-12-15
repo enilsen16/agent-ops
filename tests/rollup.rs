@@ -47,6 +47,9 @@ fn api_rollup_sums_per_bucket_session_model_and_counts_errors() {
     let hr = rollup(&ev, &[], Grain::Hour);
     let kh = ApiKey { bucket_ms: 0, ..k };
     assert_eq!(hr.api.get(&kh).unwrap().requests, 3);
+    assert_eq!(r.to_hour().api, hr.api);
+    assert_eq!(r.to_hour().tool, hr.tool);
+    assert_eq!(r.to_hour().latency, hr.latency);
 
     let tool = r.tool.values().next().unwrap();
     assert_eq!((tool.calls, tool.failures), (1, 1));

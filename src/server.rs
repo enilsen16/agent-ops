@@ -3,8 +3,8 @@
 use crate::convert::{logs_to_events_with, metrics_to_points_with, traces_to_spans_with, Privacy};
 use crate::dashboard::{load_all, Dashboard};
 use crate::net::{ensure_loopback, host_allowed};
-use crate::query::{open_reader, run, QueryOpts};
-use crate::store::{Batch, Retention, Store};
+use crate::query::{open_reader, run_with_params, QueryOpts};
+use crate::store::{Batch, Retention, Store, WriteOp};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxPath, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -22,14 +22,15 @@ use prost::Message;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
-const CHANNEL_BATCHES: usize = 512;
+const CHANNEL_OPS: usize = 128;
+const MAX_QUEUED_ROWS: usize = 50_000;
 const FLUSH_ROWS: usize = 5_000;
 const PRUNE_EVERY: Duration = Duration::from_secs(3_600);
 const READERS: usize = 2;
@@ -62,7 +63,8 @@ pub struct Counters {
 
 #[derive(Clone)]
 struct App {
-    tx: SyncSender<Batch>,
+    tx: SyncSender<WriteOp>,
+    queued_rows: Arc<AtomicUsize>,
     cfg: Arc<Config>,
     counters: Arc<Counters>,
     readers: Arc<Semaphore>,
@@ -72,11 +74,18 @@ struct App {
 impl App {
     /// Never blocks the receiver: when the writer falls behind, the exporter is told to retry.
     fn submit(&self, b: Batch) -> bool {
-        let (e, p, s) = (b.events.len() as u64, b.points.len() as u64, b.spans.len() as u64);
-        if b.rows() == 0 {
+        let rows = b.rows();
+        if rows == 0 {
             return true;
         }
-        match self.tx.try_send(b) {
+        let prev = self.queued_rows.fetch_add(rows, Ordering::Relaxed);
+        if prev.saturating_add(rows) > MAX_QUEUED_ROWS {
+            self.queued_rows.fetch_sub(rows, Ordering::Relaxed);
+            self.counters.rejected_batches.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let (e, p, s) = (b.events.len() as u64, b.points.len() as u64, b.spans.len() as u64);
+        match self.tx.try_send(WriteOp::Batch(b)) {
             Ok(()) => {
                 self.counters.events.fetch_add(e, Ordering::Relaxed);
                 self.counters.points.fetch_add(p, Ordering::Relaxed);
@@ -84,6 +93,7 @@ impl App {
                 true
             }
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.queued_rows.fetch_sub(rows, Ordering::Relaxed);
                 self.counters.rejected_batches.fetch_add(1, Ordering::Relaxed);
                 false
             }
@@ -103,17 +113,25 @@ impl App {
     }
 }
 
-fn writer_loop(mut store: Store, rx: Receiver<Batch>, cfg: Arc<Config>, counters: Arc<Counters>) {
+fn writer_loop(
+    mut store: Store,
+    rx: Receiver<WriteOp>,
+    queued_rows: Arc<AtomicUsize>,
+    cfg: Arc<Config>,
+    counters: Arc<Counters>,
+) {
     let mut pending = Batch::default();
     let mut last_flush = Instant::now();
     let mut last_prune = Instant::now() - PRUNE_EVERY;
-    let flush = |pending: &mut Batch, store: &mut Store| {
+    let mut dirty_cache = false;
+    let flush = |pending: &mut Batch, store: &mut Store, dirty_cache: &mut bool| {
         if pending.rows() == 0 {
             return;
         }
         match store.write(std::mem::take(pending)) {
             Ok(n) => {
                 counters.written_rows.fetch_add(n as u64, Ordering::Relaxed);
+                *dirty_cache = true;
             }
             Err(e) => {
                 counters.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -124,15 +142,67 @@ fn writer_loop(mut store: Store, rx: Receiver<Batch>, cfg: Arc<Config>, counters
     loop {
         let wait = cfg.flush_interval.saturating_sub(last_flush.elapsed());
         match rx.recv_timeout(wait) {
-            Ok(b) => pending.append(b),
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(WriteOp::Batch(b)) => {
+                queued_rows.fetch_sub(b.rows(), Ordering::Relaxed);
+                pending.append(b);
+            }
+            Ok(WriteOp::ReplaceT3Run { trace_id, spans }) => {
+                match store.replace_t3_run(&trace_id, &spans) {
+                    Ok(n) => {
+                        counters.written_rows.fetch_add(n as u64, Ordering::Relaxed);
+                        dirty_cache = true;
+                    }
+                    Err(e) => {
+                        counters.write_errors.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("agent-ops: T3 write failed: {e}");
+                    }
+                }
+            }
+            Ok(WriteOp::RebuildSkillDay { first_ms, today_ms }) => {
+                if let Err(e) = store.rebuild_skill_day(first_ms, today_ms) {
+                    counters.write_errors.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("agent-ops: skill_day rebuild failed: {e}");
+                } else {
+                    dirty_cache = true;
+                }
+            }
+            Ok(WriteOp::InsertPrqSpans(spans)) => match store.insert_prq_spans(&spans) {
+                Ok(n) => {
+                    counters.written_rows.fetch_add(n as u64, Ordering::Relaxed);
+                    if n > 0 {
+                        dirty_cache = true;
+                    }
+                }
+                Err(e) => {
+                    counters.write_errors.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("agent-ops: PRQ write failed: {e}");
+                }
+            },
+            Ok(WriteOp::ImportOpencode(records)) => match store.import_opencode(&records) {
+                Ok(n) => {
+                    counters.written_rows.fetch_add(n as u64, Ordering::Relaxed);
+                    if n > 0 {
+                        dirty_cache = true;
+                    }
+                }
+                Err(e) => {
+                    counters.write_errors.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("agent-ops: OpenCode write failed: {e}");
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => {
+                if pending.rows() == 0 && dirty_cache {
+                    store.shrink_memory();
+                    dirty_cache = false;
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => {
-                flush(&mut pending, &mut store);
+                flush(&mut pending, &mut store, &mut dirty_cache);
                 return;
             }
         }
         if pending.rows() >= FLUSH_ROWS || last_flush.elapsed() >= cfg.flush_interval {
-            flush(&mut pending, &mut store);
+            flush(&mut pending, &mut store, &mut dirty_cache);
             last_flush = Instant::now();
         }
         if last_prune.elapsed() >= PRUNE_EVERY {
@@ -143,6 +213,7 @@ fn writer_loop(mut store: Store, rx: Receiver<Batch>, cfg: Arc<Config>, counters
                 Ok(_) => {}
                 Err(e) => eprintln!("agent-ops: prune failed: {e}"),
             }
+            dirty_cache = false;
             last_prune = Instant::now();
         }
     }
@@ -228,6 +299,8 @@ async fn guard_host(req: Request, next: Next) -> Response {
 #[derive(Deserialize)]
 struct QueryBody {
     sql: String,
+    #[serde(default)]
+    params: std::collections::HashMap<String, String>,
     from_ms: Option<i64>,
     to_ms: Option<i64>,
     bucket_ms: Option<i64>,
@@ -246,10 +319,11 @@ async fn api_query(State(a): State<App>, Json(q): Json<QueryBody>) -> Response {
         from_ms: q.from_ms,
         to_ms: q.to_ms,
         bucket_ms: q.bucket_ms,
+        ..Default::default()
     };
     let res = tokio::task::spawn_blocking(move || {
         let conn = open_reader(&path).map_err(|e| e.to_string())?;
-        run(&conn, &q.sql, &opts).map_err(|e| e.to_string())
+        run_with_params(&conn, &q.sql, &opts, &q.params).map_err(|e| e.to_string())
     })
     .await;
     match res {
@@ -282,7 +356,9 @@ async fn api_dashboard(State(a): State<App>, AxPath(id): AxPath<String>) -> Resp
 async fn api_stats(State(a): State<App>) -> Response {
     let c = &a.counters;
     let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    let wal = a.cfg.db_path.with_extension("db-wal");
+    let mut wal = a.cfg.db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
     Json(serde_json::json!({
         "pid": std::process::id(),
         "uptime_s": a.started.elapsed().as_secs(),
@@ -300,13 +376,26 @@ async fn api_stats(State(a): State<App>) -> Response {
 }
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
-const ECHARTS_JS: &[u8] = include_bytes!("../assets/echarts.min.js");
+const UI_CSS: &str = include_str!("../assets/ui.css");
+const ECHARTS_JS_GZ: &[u8] = include_bytes!("../assets/echarts.min.js.gz");
 
 async fn index() -> Response {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], INDEX_HTML).into_response()
 }
+async fn ui_css() -> Response {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], UI_CSS).into_response()
+}
 async fn echarts() -> Response {
-    ([(header::CONTENT_TYPE, "application/javascript"), (header::CACHE_CONTROL, "public, max-age=86400")], ECHARTS_JS).into_response()
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript"),
+            (header::CONTENT_ENCODING, "gzip"),
+            (header::VARY, "Accept-Encoding"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        ECHARTS_JS_GZ,
+    )
+        .into_response()
 }
 
 async fn shutdown_signal() {
@@ -327,12 +416,23 @@ pub async fn serve(cfg: Config) -> Result<(), Box<dyn std::error::Error + Send +
     let store = Store::open(&cfg.db_path)?;
     let cfg = Arc::new(cfg);
     let counters = Arc::new(Counters::default());
-    let (tx, rx) = sync_channel::<Batch>(CHANNEL_BATCHES);
+    let queued_rows = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = sync_channel::<WriteOp>(CHANNEL_OPS);
     let writer = {
-        let (cfg, counters) = (cfg.clone(), counters.clone());
-        std::thread::Builder::new().name("agent-ops-writer".into()).spawn(move || writer_loop(store, rx, cfg, counters))?
+        let (cfg, counters, queued_rows) = (cfg.clone(), counters.clone(), queued_rows.clone());
+        std::thread::Builder::new()
+            .name("agent-ops-writer".into())
+            .spawn(move || writer_loop(store, rx, queued_rows, cfg, counters))?
     };
-    let app = App { tx, cfg: cfg.clone(), counters, readers: Arc::new(Semaphore::new(READERS)), started: Instant::now() };
+    let local_tx = tx.clone();
+    let app = App {
+        tx,
+        queued_rows,
+        cfg: cfg.clone(),
+        counters,
+        readers: Arc::new(Semaphore::new(READERS)),
+        started: Instant::now(),
+    };
 
     let otlp_http = Router::new()
         .route("/v1/logs", post(v1_logs))
@@ -345,6 +445,7 @@ pub async fn serve(cfg: Config) -> Result<(), Box<dyn std::error::Error + Send +
         .route("/", get(index))
         .route("/otel", get(|| async { axum::response::Html(include_str!("../assets/otel.html")) }))
         .route("/traces", get(|| async { axum::response::Html(include_str!("../assets/traces.html")) }))
+        .route("/assets/ui.css", get(ui_css))
         .route("/assets/echarts.min.js", get(echarts))
         .route("/api/query", post(api_query))
         .route("/api/dashboards", get(api_dashboards))
@@ -365,7 +466,7 @@ pub async fn serve(cfg: Config) -> Result<(), Box<dyn std::error::Error + Send +
         cfg.db_path.display()
     );
 
-    let _local = cfg.local.start(&cfg.db_path, cfg.retention.raw_days)?;
+    let local = cfg.local.start(local_tx, cfg.retention.raw_days)?;
     let grpc_app = app.clone();
     let grpc = tonic::transport::Server::builder()
         .add_service(LogsServiceServer::new(Grpc(grpc_app.clone())).max_decoding_message_size(MAX_BODY))
@@ -377,10 +478,14 @@ pub async fn serve(cfg: Config) -> Result<(), Box<dyn std::error::Error + Send +
 
     let (g, h, u) = tokio::join!(grpc, http, ui);
     drop(app);
+    if let Some((stop, handle)) = local {
+        drop(stop);
+        let _ = handle.join();
+    }
     g?;
     h?;
     u?;
-    // Every sender is gone once the servers stop, so the writer flushes and exits.
+    // Every sender is gone once the servers and local importer stop, so the writer flushes and exits.
     let _ = writer.join();
     Ok(())
 }

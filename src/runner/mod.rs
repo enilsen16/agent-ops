@@ -9,7 +9,7 @@ use anyhow::{anyhow, ensure, Result};
 use clap::{Args, Parser};
 use provider::{add_usage, Mode};
 use rayon::prelude::*;
-use regex::Regex;
+use regex::RegexBuilder;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -122,7 +122,7 @@ fn digest_json(value: &Value) -> String {
 }
 
 fn variants(entries: &[String]) -> Result<Vec<(String, String)>> {
-    let valid = Regex::new(r"^[A-Za-z0-9_.-]+$")?;
+    let valid = RegexBuilder::new(r"^[A-Za-z0-9_.-]+$").unicode(false).build()?;
     let mut variants: Vec<(String, String)> = vec![];
     for entry in entries {
         let (label, path) = entry
@@ -230,7 +230,7 @@ fn experiment(opts: Options, repo: Option<RepoOptions>) -> Result<(Value, i32)> 
         !opts.provider.is_empty() || repo.is_some() && !opts.run,
         "expected --provider"
     );
-    let provider = Regex::new(r"^(codex|claude)(:[A-Za-z0-9._/-]+)?$")?;
+    let provider = RegexBuilder::new(r"^(codex|claude)(:[A-Za-z0-9._/-]+)?$").unicode(false).build()?;
     let mut seen = BTreeSet::new();
     ensure!(
         opts.provider

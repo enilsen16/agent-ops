@@ -15,8 +15,8 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 wait-timeout = "0.2"
 sha2 = "0.10"
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "net", "time", "signal"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query"] }
 tonic = "0.14"
 prost = "0.14"
