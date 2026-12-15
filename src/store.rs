@@ -7,12 +7,22 @@ use rusqlite::{params, Connection, Transaction};
 use std::path::Path;
 
 const DAY_MS: i64 = 86_400_000;
+const PRUNE_CHUNK: usize = 5_000;
 
 #[derive(Debug, Default, Clone)]
 pub struct Batch {
     pub events: Vec<Event>,
     pub points: Vec<RawPoint>,
     pub spans: Vec<Span>,
+}
+
+/// Operations routed through the single writer thread so SQLite never sees concurrent writers.
+pub(crate) enum WriteOp {
+    Batch(Batch),
+    ReplaceT3Run { trace_id: String, spans: Vec<Span> },
+    RebuildSkillDay { first_ms: i64, today_ms: i64 },
+    InsertPrqSpans(Vec<Span>),
+    ImportOpencode(Vec<(String, Event)>),
 }
 
 impl Batch {
@@ -113,6 +123,7 @@ CREATE TABLE IF NOT EXISTS spans (
 CREATE INDEX IF NOT EXISTS spans_start ON spans(start_ms);
 CREATE INDEX IF NOT EXISTS spans_trace ON spans(trace_id);
 CREATE INDEX IF NOT EXISTS spans_session ON spans(session_id,start_ms) WHERE session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS local_roots ON spans(service,name,start_ms) WHERE parent_span_id='';
 CREATE INDEX IF NOT EXISTS events_trace ON events(json_extract(attrs,'$.trace_id'))
   WHERE json_extract(attrs,'$.trace_id') IS NOT NULL;
 ",
@@ -146,6 +157,7 @@ CREATE TABLE IF NOT EXISTS metric_{g} (
 "
         ));
     }
+    s.push_str(include_str!("overview.sql"));
     s.push_str(
         "
 CREATE VIEW IF NOT EXISTS sessions AS
@@ -166,7 +178,10 @@ pub struct Store {
 }
 
 fn json(m: &serde_json::Map<String, serde_json::Value>) -> String {
-    serde_json::Value::Object(m.clone()).to_string()
+    if m.is_empty() {
+        return "{}".into();
+    }
+    serde_json::to_string(m).unwrap_or_else(|_| "{}".into())
 }
 
 impl Store {
@@ -182,7 +197,9 @@ impl Store {
              PRAGMA synchronous=NORMAL;
              PRAGMA busy_timeout=5000;
              PRAGMA mmap_size=0;
-             PRAGMA temp_store=FILE;",
+             PRAGMA temp_store=FILE;
+             PRAGMA cache_size=-512;
+             PRAGMA journal_size_limit=8388608;",
         )?;
         conn.execute_batch(&schema_sql())?;
         crate::redact::migrate(&mut conn)?;
@@ -190,6 +207,7 @@ impl Store {
             .prepare("SELECT series_key, start_ms, value, seen_ms FROM delta_state")?
             .query_map([], |r| Ok((r.get(0)?, Last { start_ms: r.get(1)?, value: r.get(2)?, seen_ms: r.get(3)? })))?
             .collect::<rusqlite::Result<_>>()?;
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
         Ok(Store { conn, tracker: DeltaTracker::from_state(state) })
     }
 
@@ -197,17 +215,23 @@ impl Store {
         &self.conn
     }
 
+    /// Releases unused SQLite page cache and lookaside buffers back to the allocator.
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
     /// Writes raw rows and folds them into the minute and hour rollups in one transaction.
     pub fn write(&mut self, batch: Batch) -> rusqlite::Result<usize> {
         let staged = self.tracker.stage(batch.points);
         let points: &[MetricPoint] = &staged.points;
+        let min = rollup(&batch.events, points, Grain::Minute);
+        let hr = min.to_hour();
         let tx = self.conn.transaction()?;
         insert_events(&tx, &batch.events)?;
         insert_points(&tx, points)?;
         insert_spans(&tx, &batch.spans)?;
-        for g in [Grain::Minute, Grain::Hour] {
-            upsert_rollups(&tx, &batch.events, points, g)?;
-        }
+        upsert_rollups(&tx, &min, Grain::Minute)?;
+        upsert_rollups(&tx, &hr, Grain::Hour)?;
         {
             let mut st = tx.prepare_cached("INSERT OR REPLACE INTO delta_state VALUES (?1, ?2, ?3, ?4)")?;
             for (k, l) in &staged.updates {
@@ -220,28 +244,152 @@ impl Store {
         Ok(n)
     }
 
+    pub(crate) fn replace_t3_run(&mut self, trace_id: &str, spans: &[Span]) -> rusqlite::Result<usize> {
+        replace_t3_run_conn(&mut self.conn, trace_id, spans)
+    }
+
+    pub(crate) fn rebuild_skill_day(&mut self, first_ms: i64, today_ms: i64) -> rusqlite::Result<()> {
+        rebuild_skill_day_conn(&mut self.conn, first_ms, today_ms)
+    }
+
+    pub(crate) fn insert_prq_spans(&mut self, spans: &[Span]) -> rusqlite::Result<usize> {
+        insert_prq_spans_conn(&mut self.conn, spans)
+    }
+
+    pub(crate) fn import_opencode(&mut self, records: &[(String, Event)]) -> rusqlite::Result<usize> {
+        import_opencode_conn(&mut self.conn, records)
+    }
+
     pub fn prune(&mut self, now_ms: i64, r: &Retention) -> rusqlite::Result<PruneStats> {
         let raw_cut = now_ms - r.raw_days * DAY_MS;
         let min_cut = now_ms - r.minute_days * DAY_MS;
         let hour_cut = now_ms - r.hour_days * DAY_MS;
-        let tx = self.conn.transaction()?;
         let mut st = PruneStats {
-            events: tx.execute("DELETE FROM events WHERE ts_ms < ?1", [raw_cut])?,
-            metric_points: tx.execute("DELETE FROM metric_points WHERE ts_ms < ?1", [raw_cut])?,
-            spans: tx.execute("DELETE FROM spans WHERE start_ms < ?1", [raw_cut])?,
+            events: delete_chunks(
+                &mut self.conn,
+                "DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE ts_ms < ?1 LIMIT ?2)",
+                raw_cut,
+            )?,
+            metric_points: delete_chunks(
+                &mut self.conn,
+                "DELETE FROM metric_points WHERE rowid IN (SELECT rowid FROM metric_points WHERE ts_ms < ?1 LIMIT ?2)",
+                raw_cut,
+            )?,
+            spans: delete_chunks(
+                &mut self.conn,
+                "DELETE FROM spans WHERE rowid IN (SELECT rowid FROM spans WHERE start_ms < ?1 LIMIT ?2)",
+                raw_cut,
+            )?,
             ..Default::default()
         };
+        let tx = self.conn.transaction()?;
         for t in ["api", "tool", "latency", "metric"] {
             st.minute_rows += tx.execute(&format!("DELETE FROM {t}_minute WHERE bucket_ms < ?1"), [min_cut])?;
             st.hour_rows += tx.execute(&format!("DELETE FROM {t}_hour WHERE bucket_ms < ?1"), [hour_cut])?;
         }
+        tx.execute("DELETE FROM opencode_seen WHERE ts_ms < ?1", [hour_cut.min(min_cut).min(raw_cut)])?;
         tx.execute("DELETE FROM skill_day WHERE day_ms < ?1", [min_cut])?;
         tx.execute("DELETE FROM delta_state WHERE seen_ms < ?1", [now_ms - DAY_MS])?;
         tx.commit()?;
-        self.conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;")?;
+        self.conn.execute_batch(
+            "PRAGMA incremental_vacuum(2000);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA optimize;
+             PRAGMA shrink_memory;",
+        )?;
         self.tracker.prune(now_ms - DAY_MS);
         Ok(st)
     }
+}
+
+fn delete_chunks(conn: &mut Connection, sql: &str, cutoff: i64) -> rusqlite::Result<usize> {
+    let mut total = 0;
+    loop {
+        let tx = conn.transaction()?;
+        let n = {
+            let mut st = tx.prepare_cached(sql)?;
+            st.execute(params![cutoff, PRUNE_CHUNK as i64])?
+        };
+        tx.commit()?;
+        total += n;
+        if n < PRUNE_CHUNK {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+pub(crate) fn replace_t3_run_conn(conn: &mut Connection, trace_id: &str, spans: &[Span]) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    {
+        let mut del = tx.prepare_cached("DELETE FROM spans WHERE service='t3' AND trace_id=?1")?;
+        del.execute([trace_id])?;
+    }
+    insert_spans(&tx, spans)?;
+    tx.commit()?;
+    Ok(spans.len())
+}
+
+pub(crate) fn rebuild_skill_day_conn(conn: &mut Connection, first_ms: i64, today_ms: i64) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM skill_day WHERE day_ms >= ?1 AND day_ms < ?2", params![first_ms, today_ms])?;
+    tx.execute(
+        "INSERT INTO skill_day
+         SELECT (start_ms/86400000)*86400000, j.value, coalesce(json_extract(attrs,'$.provider'),''),
+                coalesce(json_extract(attrs,'$.model'),''), count(*),
+                sum(EXISTS (SELECT 1 FROM json_each(attrs,'$.invoked') i WHERE i.value=j.value)),
+                sum(json_extract(attrs,'$.status')='completed'),sum(json_extract(attrs,'$.status')='failed'),
+                sum(end_ms-start_ms),sum(json_extract(attrs,'$.tools')),sum(json_extract(attrs,'$.failedTools'))
+         FROM spans, json_each(attrs,'$.skills') j
+         WHERE service='t3' AND name='run' AND parent_span_id='' AND start_ms>=?1 AND start_ms<?2
+         GROUP BY 1,2,3,4",
+        params![first_ms, today_ms],
+    )?;
+    tx.commit()
+}
+
+pub(crate) fn insert_prq_spans_conn(conn: &mut Connection, spans: &[Span]) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let mut inserted = 0;
+    for span in spans {
+        let exists = {
+            let mut st = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM spans WHERE trace_id=?1 AND service='prq')")?;
+            st.query_row([&span.trace_id], |r| r.get::<_, bool>(0))?
+        };
+        if !exists {
+            insert_spans(&tx, std::slice::from_ref(span))?;
+            inserted += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(inserted)
+}
+
+pub(crate) fn import_opencode_conn(conn: &mut Connection, records: &[(String, Event)]) -> rusqlite::Result<usize> {
+    let mut total = 0;
+    // Commit replay markers and both rollups together, including across daemon restarts.
+    for chunk in records.chunks(500) {
+        let tx = conn.transaction()?;
+        let mut events = Vec::new();
+        {
+            let mut seen = tx.prepare_cached("INSERT OR IGNORE INTO opencode_seen VALUES (?1, ?2)")?;
+            for (key, event) in chunk {
+                if seen.execute(params![key, event.ts_ms])? == 1 {
+                    events.push(event.clone());
+                }
+            }
+        }
+        if !events.is_empty() {
+            let min = rollup(&events, &[], Grain::Minute);
+            let hr = min.to_hour();
+            insert_events(&tx, &events)?;
+            upsert_rollups(&tx, &min, Grain::Minute)?;
+            upsert_rollups(&tx, &hr, Grain::Hour)?;
+            total += events.len();
+        }
+        tx.commit()?;
+    }
+    Ok(total)
 }
 
 fn insert_events(tx: &Transaction, events: &[Event]) -> rusqlite::Result<()> {
@@ -281,8 +429,7 @@ pub(crate) fn insert_spans(tx: &Transaction, spans: &[Span]) -> rusqlite::Result
     Ok(())
 }
 
-fn upsert_rollups(tx: &Transaction, events: &[Event], points: &[MetricPoint], g: Grain) -> rusqlite::Result<()> {
-    let r = rollup(events, points, g);
+fn upsert_rollups(tx: &Transaction, r: &crate::rollup::Rollups, g: Grain) -> rusqlite::Result<()> {
     let sfx = g.suffix();
     {
         let mut st = tx.prepare_cached(&format!(

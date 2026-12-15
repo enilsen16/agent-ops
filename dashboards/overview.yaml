@@ -1,51 +1,221 @@
-# Built-in dashboard. Panels read the rollup tables, never raw events, so a refresh stays cheap.
-# :from and :to are the selected range in epoch ms; :bucket is the chart bucket width in ms.
-title: Agent overview
-refresh_s: 15
-range: 6h
-panels:
-  - title: Spend
-    type: stat
-    unit: usd
-    w: 2
-    sql: SELECT coalesce(sum(cost_usd), 0) AS value FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
-
-  - title: API requests
-    type: stat
-    w: 2
-    sql: SELECT coalesce(sum(requests), 0) AS value FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
-
-  - title: Active sessions (15 min)
-    type: stat
-    w: 2
+# Live agent operations dashboard.
+# Direct OTLP telemetry takes precedence over matching T3 turn snapshots.
+# :from, :to and :bucket are epoch milliseconds; :filter_model and :filter_agent bind header filters.
+title: Agent ops
+refresh_s: 10
+range: 1h
+filters:
+  - name: model
+    label: Model
     sql: |
-      SELECT count(DISTINCT session_id) AS value FROM api_minute
-      WHERE bucket_ms > :to - 900000 AND session_id <> ''
-
-  - title: Output tokens/s (5 min)
+      SELECT DISTINCT model FROM overview_api_minute
+      WHERE bucket_ms BETWEEN :from AND :to AND model <> ''
+      ORDER BY 1
+  - name: agent
+    label: Agent
+    sql: |
+      SELECT DISTINCT service FROM overview_api_minute
+      WHERE bucket_ms BETWEEN :from AND :to AND service <> ''
+      ORDER BY 1
+panels:
+  - title: Aggregate throughput
+    subtitle: output tok/s
     type: gauge
+    unit: tok_s
+    color: teal
     w: 3
-    sql: SELECT coalesce(sum(output_tokens), 0) / 300.0 AS value FROM api_minute WHERE bucket_ms > :to - 300000
+    h: 2
+    sql: |
+      WITH b AS (
+        SELECT (bucket_ms / :bucket) * :bucket AS t,
+               sum(output_tokens) * 1000.0 / :bucket AS tok_s
+        FROM overview_api_minute
+        WHERE bucket_ms BETWEEN :from AND :to
+          AND coalesce(:filter_model, '') IN ('', model)
+          AND coalesce(:filter_agent, '') IN ('', service)
+        GROUP BY t ORDER BY t
+      ), cur AS (
+        SELECT coalesce(sum(output_tokens), 0) / 300.0 AS val
+        FROM overview_api_minute
+        WHERE bucket_ms > :to - 300000
+          AND coalesce(:filter_model, '') IN ('', model)
+          AND coalesce(:filter_agent, '') IN ('', service)
+      )
+      SELECT cur.val, pts.t, pts.tok_s
+      FROM cur
+      LEFT JOIN (SELECT t, tok_s FROM b) pts ON 1 = 1
+
+  - title: Peak aggregate
+    type: stat
+    unit: tok_s
+    color: amber
+    w: 2
+    h: 1
+    sql: |
+      SELECT coalesce(max(tok_s), 0) AS value FROM (
+        SELECT sum(output_tokens) * 1000.0 / :bucket AS tok_s
+        FROM overview_api_minute
+        WHERE bucket_ms BETWEEN :from AND :to
+          AND coalesce(:filter_model, '') IN ('', model)
+          AND coalesce(:filter_agent, '') IN ('', service)
+        GROUP BY (bucket_ms / :bucket) * :bucket
+      )
+
+  - title: Running avg
+    type: stat
+    unit: tok_s
+    color: cyan
+    w: 2
+    h: 1
+    sql: |
+      SELECT coalesce(avg(tok_s), 0) AS value FROM (
+        SELECT sum(output_tokens) * 1000.0 / :bucket AS tok_s
+        FROM overview_api_minute
+        WHERE bucket_ms BETWEEN :from AND :to
+          AND coalesce(:filter_model, '') IN ('', model)
+          AND coalesce(:filter_agent, '') IN ('', service)
+        GROUP BY (bucket_ms / :bucket) * :bucket
+        HAVING sum(output_tokens) > 0
+      )
+
+  - title: Active agents
+    type: stat
+    color: green
+    w: 2
+    h: 1
+    sql: |
+      SELECT count(DISTINCT session_id) AS value
+      FROM overview_api_minute
+      WHERE bucket_ms > :to - 900000 AND session_id <> ''
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
 
   - title: Cache hit
     type: gauge
     unit: percent
     max: 100
+    color: thresholds
     w: 3
-    sql: |
-      SELECT coalesce(100.0 * sum(cache_read_tokens)
-             / nullif(sum(input_tokens + cache_read_tokens + cache_creation_tokens), 0), 0) AS value
-      FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
-
-  - title: Output tokens by model
-    type: area
-    stack: true
-    w: 8
     h: 2
     sql: |
-      SELECT (bucket_ms / :bucket) * :bucket AS t, model AS series, sum(output_tokens) AS value
-      FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
-      GROUP BY t, series ORDER BY t
+      SELECT 100.0 * sum(cache_read_tokens)
+             / nullif(sum(input_tokens + cache_read_tokens + cache_creation_tokens), 0) AS value
+      FROM overview_api_minute
+      WHERE bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
+
+  - title: Per agent
+    type: stat
+    unit: tok_s
+    color: purple
+    w: 2
+    h: 1
+    sql: |
+      SELECT coalesce(avg(tok_s), 0) AS value FROM (
+        SELECT sum(output_tokens) * 1000.0 / :bucket AS tok_s
+        FROM overview_api_minute
+        WHERE bucket_ms BETWEEN :from AND :to AND session_id <> ''
+          AND coalesce(:filter_model, '') IN ('', model)
+          AND coalesce(:filter_agent, '') IN ('', service)
+        GROUP BY session_id, (bucket_ms / :bucket) * :bucket
+        HAVING sum(output_tokens) > 0
+      )
+
+  - title: Tokens
+    type: stat
+    color: blue
+    w: 2
+    h: 1
+    sql: |
+      SELECT coalesce(sum(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS value
+      FROM overview_api_minute
+      WHERE bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
+
+  - title: Spend
+    type: stat
+    unit: usd
+    color: amber
+    w: 2
+    h: 1
+    sql: |
+      SELECT nullif(sum(cost_usd), 0) AS value
+      FROM overview_api_minute
+      WHERE bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
+
+  - title: Agents
+    subtitle: output tok/s per session
+    type: sparklines
+    unit: tok_s
+    w: 6
+    h: 3
+    sql: |
+      SELECT session_id AS series,
+             max(CASE model WHEN '' THEN service ELSE model END) AS sublabel,
+             (bucket_ms / :bucket) * :bucket AS t,
+             sum(output_tokens) * 1000.0 / :bucket AS value
+      FROM overview_api_minute
+      WHERE bucket_ms BETWEEN :from AND :to AND session_id <> ''
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
+        AND session_id IN (
+          SELECT session_id FROM overview_api_minute
+          WHERE bucket_ms BETWEEN :from AND :to AND session_id <> ''
+            AND coalesce(:filter_model, '') IN ('', model)
+            AND coalesce(:filter_agent, '') IN ('', service)
+          GROUP BY session_id ORDER BY max(bucket_ms) DESC LIMIT 36
+        )
+      GROUP BY series, t ORDER BY t
+
+  - title: Throughput tape
+    type: area
+    unit: tok_s
+    dual_axis: true
+    w: 6
+    h: 3
+    sql: |
+      SELECT (bucket_ms / :bucket) * :bucket AS t,
+             sum(output_tokens) * 1000.0 / :bucket AS "output tok/s",
+             sum(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) * 1000.0 / :bucket AS "all tok/s"
+      FROM overview_api_minute
+      WHERE bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
+      GROUP BY t ORDER BY t
+
+  - title: Fresh tokens
+    subtitle: input / output / cache write
+    type: area
+    w: 4
+    h: 2
+    sql: |
+      SELECT (bucket_ms / :bucket) * :bucket AS t,
+             sum(cache_creation_tokens) AS cacheCreation,
+             sum(input_tokens) AS input,
+             sum(output_tokens) AS output
+      FROM overview_api_minute
+      WHERE bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
+      GROUP BY t ORDER BY t
+
+  - title: Output tok/s by model
+    type: bargauge
+    unit: tok_s
+    w: 4
+    h: 2
+    sql: |
+      SELECT CASE model WHEN '' THEN 'Unattributed' ELSE model END AS label,
+             sum(output_tokens) * 1000.0 / max(1, :to - :from) AS value
+      FROM overview_api_minute
+      WHERE bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
+      GROUP BY model HAVING sum(output_tokens) > 0 ORDER BY value DESC LIMIT 6
 
   - title: Spend by model
     type: donut
@@ -53,87 +223,86 @@ panels:
     w: 4
     h: 2
     sql: |
-      SELECT CASE model WHEN '' THEN '(none)' ELSE model END AS label, round(sum(cost_usd), 4) AS value
-      FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
-      GROUP BY model ORDER BY value DESC
-
-  - title: Session throughput (output tokens)
-    type: sparklines
-    w: 6
-    h: 2
-    sql: |
-      SELECT session_id AS series, (bucket_ms / :bucket) * :bucket AS t, sum(output_tokens) AS value
-      FROM api_minute
-      WHERE bucket_ms BETWEEN :from AND :to AND session_id IN (
-        SELECT session_id FROM api_minute
-        WHERE bucket_ms BETWEEN :from AND :to AND session_id <> ''
-        GROUP BY session_id ORDER BY max(bucket_ms) DESC LIMIT 12)
-      GROUP BY series, t ORDER BY t
-
-  - title: Spend over time
-    type: line
-    unit: usd
-    w: 6
-    h: 2
-    sql: |
-      SELECT (bucket_ms / :bucket) * :bucket AS t, sum(cost_usd) AS spend
-      FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
-      GROUP BY t ORDER BY t
-
-  - title: API latency p50 / p95 by model (ms)
-    type: bar
-    w: 6
-    h: 2
-    sql: |
-      WITH h AS (
-        SELECT model, le_ms, sum(count) AS n FROM latency_minute
-        WHERE bucket_ms BETWEEN :from AND :to GROUP BY model, le_ms
-      ), c AS (
-        SELECT model, le_ms,
-               sum(n) OVER (PARTITION BY model ORDER BY le_ms) AS cum,
-               sum(n) OVER (PARTITION BY model) AS total
-        FROM h
-      )
-      SELECT CASE model WHEN '' THEN '(none)' ELSE model END AS label,
-             min(CASE WHEN cum >= 0.50 * total THEN le_ms END) AS p50_ms,
-             min(CASE WHEN cum >= 0.95 * total THEN le_ms END) AS p95_ms
-      FROM c GROUP BY model ORDER BY model
-
-  - title: Tool calls and failures
-    type: bar
-    w: 6
-    h: 2
-    sql: |
-      SELECT tool_name AS label, sum(calls) AS calls, sum(failures) AS failures
-      FROM tool_minute WHERE bucket_ms BETWEEN :from AND :to
-      GROUP BY tool_name ORDER BY calls DESC LIMIT 15
-
-  - title: Lines of code
-    type: bar
-    w: 3
-    h: 2
-    sql: |
-      SELECT CASE kind WHEN '' THEN '(none)' ELSE kind END AS label, sum(value) AS lines
-      FROM metric_minute
-      WHERE name = 'claude_code.lines_of_code.count' AND bucket_ms BETWEEN :from AND :to
-      GROUP BY kind
-
-  - title: Errors
-    type: stat
-    w: 3
-    sql: SELECT coalesce(sum(errors), 0) AS value FROM api_minute WHERE bucket_ms BETWEEN :from AND :to
+      SELECT CASE model WHEN '' THEN 'Unattributed' ELSE model END AS label,
+             round(sum(cost_usd), 4) AS value
+      FROM overview_api_minute
+      WHERE bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
+      GROUP BY model HAVING sum(cost_usd) > 0 ORDER BY value DESC
 
   - title: Sessions
-    type: table
-    w: 12
-    h: 2
+    type: stat
+    color: blue
+    w: 2
+    h: 1
     sql: |
-      SELECT session_id, service,
-             sum(requests) AS requests,
-             round(sum(cost_usd), 3) AS usd,
-             sum(output_tokens) AS output_tokens,
-             round(100.0 * sum(cache_read_tokens) / nullif(sum(input_tokens + cache_read_tokens + cache_creation_tokens), 0), 1) AS cache_hit_pct,
-             datetime(max(bucket_ms) / 1000, 'unixepoch', 'localtime') AS last_seen
-      FROM api_minute
+      SELECT count(DISTINCT session_id) AS value
+      FROM overview_api_minute
       WHERE bucket_ms BETWEEN :from AND :to AND session_id <> ''
-      GROUP BY session_id, service ORDER BY max(bucket_ms) DESC LIMIT 30
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
+
+  - title: Lines +
+    type: stat
+    color: green
+    w: 2
+    h: 1
+    sql: |
+      SELECT nullif(sum(value), 0) AS value
+      FROM metric_minute
+      WHERE name = 'claude_code.lines_of_code.count' AND kind = 'added'
+        AND bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
+
+  - title: Lines -
+    type: stat
+    color: red
+    w: 2
+    h: 1
+    sql: |
+      SELECT nullif(sum(value), 0) AS value
+      FROM metric_minute
+      WHERE name = 'claude_code.lines_of_code.count' AND kind = 'removed'
+        AND bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_model, '') IN ('', model)
+        AND coalesce(:filter_agent, '') IN ('', service)
+
+  - title: Commits
+    type: stat
+    color: cyan
+    w: 2
+    h: 1
+    sql: |
+      SELECT nullif(sum(value), 0) AS value
+      FROM metric_minute
+      WHERE name = 'claude_code.commit.count'
+        AND bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_agent, '') IN ('', service)
+
+  - title: PRs
+    type: stat
+    color: purple
+    w: 2
+    h: 1
+    sql: |
+      SELECT nullif(sum(value), 0) AS value
+      FROM metric_minute
+      WHERE name = 'claude_code.pull_request.count'
+        AND bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_agent, '') IN ('', service)
+
+  - title: Edit accept
+    type: stat
+    unit: percent
+    color: amber
+    w: 2
+    h: 1
+    sql: |
+      SELECT 100.0 * sum(CASE WHEN kind = 'accept' THEN value ELSE 0 END)
+             / nullif(sum(CASE WHEN kind IN ('accept', 'reject') THEN value ELSE 0 END), 0) AS value
+      FROM metric_minute
+      WHERE name = 'claude_code.code_edit_tool.decision'
+        AND bucket_ms BETWEEN :from AND :to
+        AND coalesce(:filter_agent, '') IN ('', service)

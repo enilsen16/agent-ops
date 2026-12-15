@@ -47,12 +47,26 @@ export OTEL_METRIC_EXPORT_INTERVAL=10000
 export OTEL_LOGS_EXPORT_INTERVAL=5000
 ```
 
-For Codex, set its `[otel]` exporter to OTLP gRPC at `http://127.0.0.1:4317` (see the Codex config reference). Codex fields map to the same columns as the Claude Code fields:
+For Codex, add the following to `~/.codex/config.toml` and start a new client process.
+
+```toml
+[otel]
+log_user_prompt = false
+exporter = { otlp-grpc = { endpoint = "http://127.0.0.1:4317", headers = {} } }
+```
+
+Codex fields map to the same columns as the Claude Code fields.
 
 - `conversation.id` is `session_id`, and the `event.name` attribute is the event name.
 - On `sse_event`, `input_token_count` includes cached tokens, so `input_tokens` stores it minus `cached_token_count`, as Claude Code does. `cache_write_token_count` is `cache_creation_tokens`.
 - `turn_cost` (`usage.estimated_usd`) is `cost_usd`.
 - `websocket_request` counts as a request. A request with `error.message` or an HTTP status of 400 or more also counts as an error.
+
+## OpenCode
+
+Pass `--opencode-db "$HOME/.local/share/opencode/opencode.db"` to `serve` or `install` alongside your other flags. The importer reads OpenCode v2's `session_message` and `session_part` tables in read-only mode. It imports completed assistant messages as requests, their elapsed time, reported tokens and cost, and completed or failed tool results. It skips message text and tool arguments. A local model can report zero cost.
+
+The importer checks recent messages every ten seconds and revisits the raw retention window at startup and every ten minutes. Message IDs and tool ordinals prevent repeated imports from inflating totals.
 
 ## T3 Code
 
@@ -281,16 +295,25 @@ Prefer the summary tables. A scan of 7 days of raw `events` takes seconds; the s
 
 ## Dashboards
 
-The built-in dashboard is `dashboards/overview.yaml`. Add YAML files to `~/.config/agent-ops/dashboards/` (or `--dashboards DIR`). A file with the same id as a built-in replaces it. Reload the page to see changes.
+**Agent ops** is the default live dashboard at `http://127.0.0.1:4319`. It combines direct Claude Code and Codex telemetry with OpenCode imports. With `--t3-db`, it also uses T3 provider turn snapshots within raw retention (seven days by default). Snapshots can represent only the last model response in a turn. They supply token, cache, session and tool activity. Request counts, spend and latency require direct data. Choose **T3 activity** for provider turns, RPC requests, Git commands and orchestration commands from T3 server metrics.
+
+The `overview_api_minute` and `overview_tool_minute` views prefer direct events matching the native session ID and turn time interval. Token and tool matches are independent. If IDs are missing or timestamps disagree, the match can fail. A partial direct feed can also undercount a turn. The underlying rollups contain direct data only.
+
+Add YAML files to `~/.config/agent-ops/dashboards/` (or `--dashboards DIR`). A file with the same id as a built-in replaces it. Reload the page to see changes.
 
 ```yaml
 title: My view
-refresh_s: 15
-range: 6h          # 15m, 1h, 6h, 24h, 7d or 30d
+refresh_s: 10
+range: 1h                  # 15m, 1h, 6h, 24h, 7d or 30d
+filters:                   # optional dropdowns bound as :filter_<name>
+  - name: model
+    label: Model
+    sql: SELECT DISTINCT model FROM overview_api_minute WHERE bucket_ms BETWEEN :from AND :to AND model <> '' ORDER BY 1
 panels:
   - title: Spend by model
-    type: donut      # stat, gauge, line, area, bar, donut, table, sparklines
-    unit: usd        # optional: usd, percent, ms
+    type: donut      # stat, gauge, line, area, bar, bargauge, donut, table, sparklines
+    unit: usd        # optional: usd, percent, ms, tok_s
+    color: amber     # optional accent for stat/gauge: amber, cyan, green, purple, blue, red, teal, thresholds, or #hex
     w: 4             # width in grid columns (1-12), default 3
     h: 2             # height in rows (1-4), default 1
     sql: |
@@ -302,12 +325,13 @@ Column shapes per panel type:
 
 | Type | Columns |
 |---|---|
-| `stat`, `gauge` | First column of the first row. `gauge` takes `max`. |
-| `line`, `area` | `t, series, value`, or `t, col1, col2, ...` (one line per column). `stack: true` stacks them. |
-| `bar` | `label, value1, value2, ...` |
+| `stat` | First column of the first row. |
+| `gauge` | `value`, or `(current, t, value)` for a gauge with a mini sparkline. Takes `max` and `color: thresholds`. |
+| `line`, `area` | `t, series, value`, or `t, col1, col2, ...` (one line per column). `stack: true` stacks; `dual_axis: true` puts series 2 on a right axis. |
+| `bar`, `bargauge` | `label, value` (`bar` also accepts multiple value columns). |
 | `donut` | `label, value` |
-| `table` | Any columns. |
-| `sparklines` | `series, t, value`. One small line per series. |
+| `table` | Any columns (`trace_id` links to `/traces`). |
+| `sparklines` | `series, t, value` or `series, sublabel, t, value`. One small tile per series. |
 
 The page loads ECharts from the binary, so it works offline. It stops refreshing while the tab is hidden.
 

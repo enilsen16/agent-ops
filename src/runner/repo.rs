@@ -5,7 +5,7 @@ use super::{
     RepoOptions,
 };
 use anyhow::{ensure, Result};
-use regex::Regex;
+use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -51,9 +51,10 @@ fn repro(path: &str) -> bool {
 
 impl Case<Vec<String>> {
     fn validate(&self, discover: bool) -> Result<()> {
-        let safe = Regex::new(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")?;
+        let safe = RegexBuilder::new(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$").unicode(false).build()?;
+        let valid_id = RegexBuilder::new(r"^[A-Za-z0-9_.-]+$").unicode(false).build()?;
         ensure!(
-            Regex::new(r"^[\w.-]+$")?.is_match(&self.id) && !self.task.trim().is_empty(),
+            valid_id.is_match(&self.id) && !self.task.trim().is_empty(),
             "invalid ID or task"
         );
         for items in [&self.files, &self.editable, &self.fix, &self.guard] {
@@ -66,7 +67,7 @@ impl Case<Vec<String>> {
                 "invalid or duplicate file paths or test names"
             );
         }
-        let test = Regex::new(r"^Test[A-Z0-9_]\w*$")?;
+        let test = RegexBuilder::new(r"^Test[A-Z0-9_][A-Za-z0-9_]*$").unicode(false).build()?;
         ensure!(
             self.fix.iter().chain(&self.guard).all(|n| test.is_match(n))
                 && self.fix.iter().all(|n| !self.guard.contains(n)),

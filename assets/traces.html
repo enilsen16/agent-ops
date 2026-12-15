@@ -3,56 +3,43 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Traces &amp; skills · agent-ops</title>
+<link rel="stylesheet" href="/assets/ui.css">
 <style>
-:root{color-scheme:dark;--bg:#0d1117;--panel:#161b22;--line:#30363d;--txt:#e6edf3;--sub:#9baabd;--blue:#79c0ff;--mint:#56d4b2;--bad:#ff928c}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--txt);font:13px/1.55 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;font-variant-numeric:tabular-nums}
-main{max-width:1560px;margin:auto;padding:20px 3vw}
-header,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-header{padding-bottom:16px;border-bottom:1px solid var(--line)}
-a,button{color:var(--blue);cursor:pointer;text-decoration:none}
-a:hover,button:hover{text-decoration:underline}
-h1,h2,p{margin:0}h1{font-size:18px}h2{font-size:15px;font-weight:600}
-button,input,select{font:inherit;background:var(--panel);padding:5px 9px;border:1px solid var(--line);border-radius:6px}
-#notice{margin-left:auto}
-small,p,#notice,.sub{color:var(--sub);font-size:12px}
 section{margin-top:20px}
-.box{border:1px solid var(--line);border-radius:8px;overflow:auto;margin-top:10px;max-height:290px}
-table{border-collapse:collapse;width:100%;white-space:nowrap}
-th,td{padding:7px 12px;text-align:right;border-bottom:1px solid #242d39}
-th{font-size:12px;color:var(--sub);font-weight:500;background:var(--panel);position:sticky;top:0;z-index:1}
+.box{margin-top:10px;max-height:290px;background:transparent}
+th,td{text-align:right}
 td:first-child,th:first-child{text-align:left}
-tr:last-child td{border:0}
-tbody tr:hover,.selected{background:#192839}
 td button{padding:0;background:none;border:0}
-.bad{color:var(--bad)}.good{color:var(--mint)}.active{color:var(--blue)}
 #summary{font-size:14px;margin-top:14px}
 #summary strong{font-size:19px;color:var(--txt)}
-#grid{display:grid;grid-template-columns:minmax(350px, 2fr) minmax(440px, 3fr);gap:20px}
+#grid{display:grid;grid-template-columns:minmax(350px,2fr) minmax(440px,3fr);gap:20px}
 #runs,#detail{max-height:670px;min-height:150px}
 #detail>p,#runs>p{padding:14px}
 .run{display:block;border:0;border-radius:0;border-bottom:1px solid var(--line);padding:10px 12px;text-align:left;width:100%;background:transparent;color:inherit}
-.run:hover,.run.selected{background:#192839;text-decoration:none}
+.run:hover,.run.selected{background:var(--hover);text-decoration:none}
 .run span{float:right}
 .run small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.track{background:linear-gradient(90deg,#30363d 1px,transparent 1px) 0 0 / 25% 100%;height:18px;position:relative;min-width:100px}
+.track{background:linear-gradient(90deg,var(--line) 1px,transparent 1px) 0 0 / 25% 100%;height:18px;position:relative;min-width:100px}
 .bar{position:absolute;min-width:3px;height:9px;top:5px;border-radius:3px;background:#6bade7}
 .water{table-layout:fixed;min-width:435px}
 .water td,.water th{font-size:12px;padding:5px 8px;overflow:hidden;text-overflow:ellipsis}
-.water td:first-child{width:46%}.water th:first-child{width:46%}.water th:last-child{width:76px}
+.water td:first-child,.water th:first-child{width:46%}
+.water th:last-child{width:76px}
 .water tbody tr{cursor:pointer}
 .water tr:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
 #meta{white-space:pre-wrap;overflow-wrap:anywhere;color:#bdd8f1;font:12px/1.6 ui-monospace,monospace;margin:8px 0}
 #thread{overflow-wrap:anywhere}
 #prq{padding:12px 16px;background:var(--panel);border:1px solid var(--line);border-radius:8px}
-@media(max-width:960px){#grid{display:block}#runs{max-height:320px}main{padding:12px}}
+@media(max-width:960px){#grid{display:block}#runs{max-height:320px}}
 </style>
 <main>
-<header><a href="/">agent-ops</a><h1>Traces &amp; skills</h1><a href="/otel">Native OTLP ↗</a>
+<header>
+<a class="brand" href="/">agent-ops</a>
+<nav class="nav" aria-label="Pages"><a href="/">Dashboards</a><a href="/traces" aria-current="page">Traces &amp; skills</a><a href="/otel">Native OTLP</a></nav>
 <select id="range" aria-label="Time range"><option value="1">1 hour</option><option value="24">24 hours</option><option value="168" selected>7 days</option></select>
 <select id="provider" aria-label="Provider"><option value="">All providers</option></select>
 <label><input type="checkbox" id="live" checked> Live</label>
-<button id="refresh">Refresh</button><span id="notice" role="status"></span></header>
+<button id="refresh">Refresh</button><span id="notice" class="status" role="status"></span></header>
 <div class="row" id="summary"></div>
 <section>
 <div class="row"><h2>Skills</h2><button id="reset">All runs</button><span class="sub">One count per skill per run. A file read is indirect evidence. Completion alone doesn’t measure quality.</span></div>
@@ -81,10 +68,10 @@ const time = ms => new Date(ms).toLocaleString(undefined,{month:'short',day:'num
 const duration = ms => ms<1000 ? ms+' ms' : ms<60000 ? (ms/1000).toFixed(1)+' s' : Math.floor(ms/60000)+'m '+Math.floor(ms%60000/1000)+'s';
 const color = s => s==='failed'?'bad':s==='completed'?'good':s==='running'?'active':'sub';
 let data=[], skill='', selected=location.hash.slice(1), limit=100, generation=0, busy=false;
-async function query(sql) {
+async function query(sql,params={}) {
   const to=Date.now();
   const response=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({sql,from_ms:to-Number($('range').value)*3600000,to_ms:to,max_rows:50000})});
+    body:JSON.stringify({sql,params,from_ms:to-Number($('range').value)*3600000,to_ms:to,max_rows:50000})});
   const j=await response.json();
   if(!response.ok || j.truncated) throw Error(j.error||'Too many rows. Select a shorter range.');
   return j.rows;
@@ -114,7 +101,7 @@ function render(){
   if(!groups.size) {const tr=node('tr');const td=node('td','No completed skill calls or reads in this range.','sub');td.colSpan=8;tr.append(td);$('skills').append(tr);}
   const term=$('search').value.toLowerCase();
   const visible=rows.filter(r=>(!skill || r.skills.includes(skill)) && (!$('errors').checked || r.failedTools || r.status==='failed')
-    && [r.thread,r.model,r.provider,r.trace,...r.skills].join(' ').toLowerCase().includes(term));
+    && [r.threadTitle,r.projectTitle,r.thread,r.model,r.provider,r.trace,...r.skills].join(' ').toLowerCase().includes(term));
   const current=visible.find(r=>r.trace===selected)||visible[0];
   selected=current?.trace||'';
   $('count').textContent=(skill||'Runs')+' · '+fmt(visible.length);
@@ -122,7 +109,7 @@ function render(){
   const end=Math.max(limit,visible.indexOf(current)+1);
   for(const r of visible.slice(0,end)){
     const b=button(null,()=>{selected=r.trace; history.replaceState(null,'','#'+selected);render();},'run'+(r===current?' selected':''));
-    b.append(node('span',r.status,color(r.status)),node('b',r.skills.join(', ')||r.model||r.provider),
+    b.append(node('span',r.status,color(r.status)),node('b',r.threadTitle||r.skills.join(', ')||r.model||r.provider),
       node('small',time(r.start)+' · '+r.provider+' · #'+r.ordinal+' · '+duration(r.ms)+' · '+r.tools+' tools'+(r.failedTools?' · '+r.failedTools+' failed':'')));
     list.append(b);
   }
@@ -135,13 +122,13 @@ async function timeline(r){
   const ticket=++generation;
   if(!r){for(const id of ['thread','detail','meta','timing']) $(id).replaceChildren();return;}
   if(!/^[a-f0-9]{32}$/.test(r.trace)) throw Error('Invalid trace ID');
-  const result=await query("SELECT name,start_ms,end_ms,attrs,span_id,parent_span_id FROM spans WHERE service='t3' AND trace_id='"+r.trace+"' ORDER BY start_ms,end_ms DESC");
+  const result=await query("SELECT name,start_ms,end_ms,attrs,span_id,parent_span_id FROM spans WHERE service='t3' AND trace_id=:filter_id ORDER BY start_ms,end_ms DESC",{id:r.trace});
   if(ticket!==generation)return;
   const spans=result.map(([name,start,end,a,id,parent])=>({name,start,end,a:JSON.parse(a),id,parent}));
   const first=Math.min(r.start,...spans.map(s=>s.start)),last=Math.max(r.start+r.ms,...spans.map(s=>s.end));
   const width=Math.max(1,last-first);
   $('timing').textContent=duration(r.ms)+' · '+spans.length+' spans · '+(r.model||r.provider);
-  $('thread').textContent='Thread '+r.thread+' · run '+r.ordinal;
+  $('thread').textContent=(r.threadTitle||r.model||r.provider)+' · run '+r.ordinal;
   const native=node('a','Native spans for this thread ↗');
   native.href='/otel?thread='+encodeURIComponent(r.thread);
   $('thread').append(' · ',native);

@@ -98,6 +98,69 @@ pub struct Rollups {
     pub metric: HashMap<MetricKey, f64>,
 }
 
+impl Rollups {
+    /// Aggregates per-minute rollups into per-hour rollups without rescanning raw rows.
+    pub fn to_hour(&self) -> Rollups {
+        let mut r = Rollups::default();
+        for (k, a) in &self.api {
+            let entry = r
+                .api
+                .entry(ApiKey {
+                    bucket_ms: bucket_start(k.bucket_ms, Grain::Hour),
+                    service: k.service.clone(),
+                    session_id: k.session_id.clone(),
+                    model: k.model.clone(),
+                })
+                .or_default();
+            entry.requests += a.requests;
+            entry.errors += a.errors;
+            entry.input_tokens += a.input_tokens;
+            entry.output_tokens += a.output_tokens;
+            entry.cache_read_tokens += a.cache_read_tokens;
+            entry.cache_creation_tokens += a.cache_creation_tokens;
+            entry.cost_usd += a.cost_usd;
+            entry.duration_ms_sum += a.duration_ms_sum;
+        }
+        for (k, t) in &self.tool {
+            let entry = r
+                .tool
+                .entry(ToolKey {
+                    bucket_ms: bucket_start(k.bucket_ms, Grain::Hour),
+                    service: k.service.clone(),
+                    session_id: k.session_id.clone(),
+                    tool_name: k.tool_name.clone(),
+                })
+                .or_default();
+            entry.calls += t.calls;
+            entry.failures += t.failures;
+            entry.duration_ms_sum += t.duration_ms_sum;
+        }
+        for (k, &n) in &self.latency {
+            *r.latency
+                .entry(LatKey {
+                    bucket_ms: bucket_start(k.bucket_ms, Grain::Hour),
+                    service: k.service.clone(),
+                    model: k.model.clone(),
+                    le_ms: k.le_ms,
+                })
+                .or_default() += n;
+        }
+        for (k, &v) in &self.metric {
+            *r.metric
+                .entry(MetricKey {
+                    bucket_ms: bucket_start(k.bucket_ms, Grain::Hour),
+                    service: k.service.clone(),
+                    name: k.name.clone(),
+                    session_id: k.session_id.clone(),
+                    model: k.model.clone(),
+                    kind: k.kind.clone(),
+                })
+                .or_default() += v;
+        }
+        r
+    }
+}
+
 fn has_tokens(e: &Event) -> bool {
     e.input_tokens.is_some() || e.output_tokens.is_some() || e.cache_read_tokens.is_some() || e.cache_creation_tokens.is_some()
 }
@@ -110,16 +173,21 @@ fn failed_attempt(e: &Event) -> bool {
 pub fn rollup(events: &[Event], points: &[MetricPoint], g: Grain) -> Rollups {
     let mut r = Rollups::default();
     for e in events {
-        let bucket_ms = bucket_start(e.ts_ms, g);
-        let session = e.session_id.clone().unwrap_or_default();
         // Codex sends responses over websockets as well as HTTP; each is one model request.
         let is_req = e.event_name == "api_request" || e.event_name == "websocket_request";
         let is_err = e.event_name == "api_error" || (is_req && failed_attempt(e));
         // Codex reports tokens on sse_event and cost on turn_cost, so those count toward usage too.
-        if is_req || is_err || has_tokens(e) || e.cost_usd.is_some() {
+        let is_api = is_req || is_err || has_tokens(e) || e.cost_usd.is_some();
+        let is_tool = e.event_name == "tool_result";
+        if !is_api && !is_tool {
+            continue;
+        }
+        let bucket_ms = bucket_start(e.ts_ms, g);
+        let session = e.session_id.as_deref().unwrap_or("");
+        if is_api {
             let a = r
                 .api
-                .entry(ApiKey { bucket_ms, service: e.service.clone(), session_id: session.clone(), model: e.model.clone().unwrap_or_default() })
+                .entry(ApiKey { bucket_ms, service: e.service.clone(), session_id: session.to_owned(), model: e.model.clone().unwrap_or_default() })
                 .or_default();
             a.requests += is_req as i64;
             a.errors += is_err as i64;
@@ -137,10 +205,10 @@ pub fn rollup(events: &[Event], points: &[MetricPoint], g: Grain) -> Rollups {
                 }
             }
         }
-        if e.event_name == "tool_result" {
+        if is_tool {
             let t = r
                 .tool
-                .entry(ToolKey { bucket_ms, service: e.service.clone(), session_id: session, tool_name: e.tool_name.clone().unwrap_or_default() })
+                .entry(ToolKey { bucket_ms, service: e.service.clone(), session_id: session.to_owned(), tool_name: e.tool_name.clone().unwrap_or_default() })
                 .or_default();
             t.calls += 1;
             t.failures += (e.success == Some(false)) as i64;

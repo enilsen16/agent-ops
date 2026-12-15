@@ -14,7 +14,7 @@ OUT=${OUT:-soak-out/$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$OUT"
 
 mise x rust@stable -- cargo build --release -j 4 --bins >/dev/null
-BIN=target/release
+BIN="${CARGO_TARGET_DIR:-target}/release"
 
 "$BIN/agent-ops" serve --db "$OUT/soak.db" --grpc 127.0.0.1:14317 --http 127.0.0.1:14318 --ui 127.0.0.1:14319 \
   --dashboards "$OUT/no-user-dashboards" >"$OUT/server.log" 2>&1 &

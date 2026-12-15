@@ -23,14 +23,30 @@ fn every_builtin_panel_query_runs_against_real_schema() {
         vec![sum_point(now, now - 60_000, 12.0, vec![s("session.id", "s1"), s("type", "added")])])]);
     st.write(Batch { events: logs_to_events(&logs("claude-code", recs), 0), points: metrics_to_points(&req).0, ..Default::default() }).unwrap();
 
+    let counters = ["provider_turns", "rpc_requests", "git_commands", "orchestration_commands"].map(|name| {
+        sum_metric(&format!("t3_{name}_total"), AggregationTemporality::Delta,
+            vec![sum_point(now, now - 60_000, 3.0, vec![])])
+    });
+    let req = metrics("t3code-server", counters.into());
+    st.write(Batch { points: metrics_to_points(&req).0, ..Default::default() }).unwrap();
+
     let c = open_reader(&path).unwrap();
     let dashes = builtin();
-    assert!(!dashes.is_empty());
+    assert!(dashes.iter().any(|d| d.id == "t3"));
     for d in &dashes {
         assert!(!d.panels.is_empty(), "{} has panels", d.id);
+        let opts = QueryOpts { from_ms: Some(now - 6 * 3_600_000), to_ms: Some(now), bucket_ms: Some(60_000), ..Default::default() };
+        for f in &d.filters {
+            let r = run(&c, &f.sql, &opts).unwrap_or_else(|e| panic!("{} / filter {}: {e}", d.id, f.name));
+            assert!(!r.rows.is_empty(), "{} / filter {} returned no rows on seeded data", d.id, f.name);
+        }
         for p in &d.panels {
-            let opts = QueryOpts { from_ms: Some(now - 6 * 3_600_000), to_ms: Some(now), bucket_ms: Some(60_000), ..Default::default() };
             let r = run(&c, &p.sql, &opts).unwrap_or_else(|e| panic!("{} / {}: {e}", d.id, p.title));
+            if d.id == "t3" {
+                assert_eq!(r.rows, vec![vec![serde_json::json!(now), serde_json::json!(3.0)]]);
+                let earlier = QueryOpts { to_ms: Some(now - 1), ..opts };
+                assert!(run(&c, &p.sql, &earlier).unwrap().rows.is_empty());
+            }
             assert!(!r.rows.is_empty(), "{} / {} returned no rows on seeded data", d.id, p.title);
         }
     }

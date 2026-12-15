@@ -1,6 +1,6 @@
 //! Drop the whole affected field. Matching only a value can leave part of
 //! a multiline key, quoted password or escaped credential in a tool result.
-use regex::Regex;
+use regex::bytes::{Regex, RegexBuilder};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -8,7 +8,14 @@ use std::sync::LazyLock;
 pub const MASK: &str = "[REDACTED]";
 
 const KEY: &str = r"(?:[a-z0-9_.-]+[_.-])?(?:api[_.-]?key|access[_.-]?key(?:[_.-]?id)?|secret(?:[_.-]?access[_.-]?key)?|client[_.-]?secret|private[_.-]?key|password|passwd|pwd|passphrase|token|access[_.-]?token|refresh[_.-]?token|id[_.-]?token|auth[_.-]?token|auth|authorization|cookie|set-cookie|credentials?|signature)";
-static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?i)^{KEY}$")).unwrap());
+static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(&format!("^{KEY}$"))
+        .unicode(false)
+        .case_insensitive(true)
+        .dfa_size_limit(16 * 1024)
+        .build()
+        .unwrap()
+});
 static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
     let patterns = [
         r#"(?i)\b@KEY@[\\'"]*\s*(?:[:=]|%3d)"#,
@@ -23,15 +30,19 @@ static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
         r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
         r"(?i)https://hooks\.slack\.com/services/",
     ];
-    Regex::new(&patterns.join("|").replace("@KEY@", KEY)).unwrap()
+    RegexBuilder::new(&patterns.join("|").replace("@KEY@", KEY))
+        .unicode(false)
+        .dfa_size_limit(64 * 1024)
+        .build()
+        .unwrap()
 });
 
 pub fn sensitive(key: &str) -> bool {
-    SENSITIVE.is_match(key)
+    SENSITIVE.is_match(key.as_bytes())
 }
 
 pub fn clean(s: &str) -> &str {
-    if CONTENT.is_match(s) {
+    if CONTENT.is_match(s.as_bytes()) {
         MASK
     } else {
         s

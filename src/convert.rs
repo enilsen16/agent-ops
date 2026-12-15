@@ -73,12 +73,18 @@ fn any_to_json(v: &AnyValue) -> Value {
 }
 
 fn cap(s: &str) -> String {
-    if s.chars().count() <= MAX_ATTR_CHARS {
+    if s.len() <= MAX_ATTR_CHARS {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(MAX_ATTR_CHARS).collect();
-    out.push_str("…[truncated]");
-    out
+    match s.char_indices().nth(MAX_ATTR_CHARS) {
+        None => s.to_string(),
+        Some((idx, _)) => {
+            let mut out = String::with_capacity(idx + "…[truncated]".len());
+            out.push_str(&s[..idx]);
+            out.push_str("…[truncated]");
+            out
+        }
+    }
 }
 
 fn attribute_value(kv: &KeyValue) -> Value {
@@ -350,7 +356,13 @@ pub fn metrics_to_points_with(req: &ExportMetricsServiceRequest, pv: &Privacy) -
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(b.len() * 2);
+    for &x in b {
+        out.push(LUT[(x >> 4) as usize] as char);
+        out.push(LUT[(x & 0x0f) as usize] as char);
+    }
+    out
 }
 
 pub fn traces_to_spans(req: &ExportTraceServiceRequest) -> Vec<Span> {
