@@ -2,7 +2,7 @@
 
 agent-ops is a local OpenTelemetry store for coding agents. It is one binary, and it keeps all data on this machine.
 
-- It receives OTLP logs, metrics and traces over gRPC (`127.0.0.1:4317`) and HTTP/protobuf (`127.0.0.1:4318`).
+- It receives OTLP logs, metrics and traces over gRPC (`127.0.0.1:4317`) and HTTP with JSON or protobuf (`127.0.0.1:4318`).
 - It writes the data to one SQLite file and keeps per-minute and per-hour summary tables up to date on each write.
 - It serves dashboards at `http://127.0.0.1:4319`. A dashboard is a YAML file of SQL panels.
 - Agents and people query the same data with read-only SQL: `agent-ops sql "..."`.
@@ -53,6 +53,197 @@ For Codex, set its `[otel]` exporter to OTLP gRPC at `http://127.0.0.1:4317` (se
 - On `sse_event`, `input_token_count` includes cached tokens, so `input_tokens` stores it minus `cached_token_count`, as Claude Code does. `cache_write_token_count` is `cache_creation_tokens`.
 - `turn_cost` (`usage.estimated_usd`) is `cost_usd`.
 - `websocket_request` counts as a request. A request with `error.message` or an HTTP status of 400 or more also counts as an error.
+
+## T3 Code
+
+Use the same binary for T3's native OTLP feed and the higher-level run timeline. In T3's telemetry export settings, save these three HTTP URLs and restart T3 when convenient.
+
+| Signal | Endpoint |
+| --- | --- |
+| Traces | `http://127.0.0.1:4318/v1/traces` |
+| Logs | `http://127.0.0.1:4318/v1/logs` |
+| Metrics | `http://127.0.0.1:4318/v1/metrics` |
+
+Open [Native OTLP](http://127.0.0.1:4319/otel) to search spans, inspect a trace and its correlated logs, and browse numeric metrics. T3 decides what to export. Trace IDs on native logs link them to native spans. The receiver keeps span timings, status, parent IDs, link IDs and event counts. It skips histogram and summary points. With default privacy, T3 service names starting with `t3code-` use a limited set of fields. Most free-form log bodies become a generic label. Treat the local database as private.
+
+For [Traces & skills](http://127.0.0.1:4319/traces), pass the local T3 database path to the daemon. The PRQ directory is optional. Omit it on machines without those jobs.
+
+```sh
+~/.local/bin/agent-ops install --t3-db "$HOME/.t3/userdata/statev2.sqlite" --prq-dir "$HOME/Projects/review-speed"
+```
+
+Every ten seconds the daemon reads new and active runs through a read-only handle to T3's v2 projections. It reconciles statuses every ten minutes. This depends on T3's internal schema. Each run has its own derived trace ID under service `t3`, with provider turns and turn items as child spans. Thread IDs connect these to native spans when T3 exports the ID. Token snapshots reflect what T3 reported for each provider turn. Avoid summing them as billable totals.
+
+A completed Skill tool call counts as explicit use. A completed Read or recognized shell read of a SKILL.md path is weaker evidence. This misses bundled or implicit skills and can count inspections. Each skill counts once per run, with explicit calls taking precedence. Failures and elapsed time describe the entire run. By default the importer stores no prompts, commands, message text, tool bodies or reasoning text.
+
+The optional PRQ reader consumes completed lines in `shadow.jsonl` and `stats.jsonl` into independent `prq` spans. It retains numeric measures, verdict, model and judge error flag. It does not infer a connection to a skill or run.
+
+Raw spans use `--raw-days` (default 7). The `skill_day` table keeps aggregate counts by UTC day, provider and model for complete days using `--minute-days` (default 90). For example, to review a skill over time, run
+
+```sh
+agent-ops sql "SELECT date(day_ms/1000,'unixepoch') AS day, skill, sum(runs), sum(invoked), sum(completed), sum(failed_tools) FROM skill_day GROUP BY day,skill ORDER BY day DESC"
+```
+
+To stop collecting, clear the three T3 endpoints, restart T3, and run `agent-ops uninstall`. This leaves the database in place.
+
+## Project history and retrospectives
+
+Run these from a checkout or pass `--root PATH` to `project`. Linked Git worktrees share a key derived from the canonical common Git directory. Separate clones have separate keys. Outside Git, use the exact workspace directory.
+
+```sh
+agent-ops project --since 7d "SELECT trace_id, tools, failures FROM project_runs WHERE start_ms >= :from ORDER BY failures DESC LIMIT 10"
+agent-ops project --since 1d "SELECT trace_id, ordinal, name, exit_code FROM project_actions WHERE start_ms >= :from AND (exit_code <> 0 OR status_code = 2) ORDER BY start_ms DESC LIMIT 20"
+```
+
+The T3 importer resolves each thread's registered project root and stores a hash on the run. Missing or inaccessible roots remain unscoped. Restart the updated importer to index existing runs within raw retention. The read-only CLI creates temporary views for each query. Only the `project_*` views apply the filter. Ordinary tables still cover the entire machine.
+
+- `project_runs` and `project_actions` cover imported T3 runs and turn items. Order items by `ordinal` within a trace.
+- `project_events`, `project_spans` and `project_metrics` cover raw telemetry tagged with the project key or, when untagged, matching a T3 thread by session ID. For clients that support OTLP resource attributes, set this in the checkout before launching the client.
+
+```sh
+export OTEL_RESOURCE_ATTRIBUTES="${OTEL_RESOURCE_ATTRIBUTES:+$OTEL_RESOURCE_ATTRIBUTES,}agent_ops.project=$(agent-ops project-id)"
+```
+
+### Optional action content
+
+```sh
+agent-ops serve --t3-db "$HOME/.t3/userdata/statev2.sqlite" --t3-actions-for "$PWD"
+```
+
+This captures content for the selected project and linked worktrees within raw retention (default seven days), including earlier runs. Other projects retain metadata only. Use an absolute path with launchd. The broader `--t3-actions` flag captures **all projects** instead. It adds command and dynamic tool inputs and outputs plus user messages to span attributes. Each field is capped at 16,384 characters. Reasoning items and assistant messages remain metadata only. The separate `--keep-content` flag governs OTLP.
+
+Secret filtering runs even with content capture enabled. It replaces a matching field with `[REDACTED]` before storage. It checks T3 action content, OTLP attribute values and common credential keys, log names, metric names and span names. Patterns include authorization headers, private keys, credential assignments, URLs with user info and common provider tokens. On first startup the daemon also filters existing T3 action fields. Historical OTLP rows, backups and the T3 source database are unchanged.
+
+Filtering is best effort. It can hide useful output or miss unlabelled, encoded or split secrets. These fields can still contain credentials, private code and personal data. Anyone with database or query API access can read them. Keep the database private and the server on loopback. Removing the flag stops new capture. Reimported runs lose content, but older rows can remain until pruning.
+
+The [agent-retro skill](.agents/skills/agent-retro/SKILL.md) starts with aggregate counts and inspects selected runs for failed attempts, corrections and repeatable procedures. To use it in other projects, copy its directory to your agent's user skills directory.
+
+## Agent evaluations
+
+### Review real runs
+
+```sh
+agent-ops eval traces --since 7d
+agent-ops project --since 7d "SELECT provider, tool_status, exit_source, command_outcome, count(*) FROM project_actions WHERE kind='command_execution' AND start_ms>=:from GROUP BY 1,2,3,4"
+```
+
+Run in a checkout or use `--root PATH`. For a repeatable interval add `--until-ms EPOCH_MS`. The report includes runs starting in the half-open window that have completed, failed, been cancelled or been interrupted. The underlying history still expires. Save a report before raw retention rolls past the interval.
+
+`exit_code` prefers the native integer. For a failed Claude Agent command with no native code, the importer recognizes a leading `Error: Exit code N` line with N from 1 through 255. Sources are `native`, `claude_header` and `status_only`. Header parsing works with content capture disabled. `command_outcome` separates zero, nonzero, completed or failed without a code, interrupted and unknown. An old row awaiting reimport is unclassified. Tool status is independent of process status. A search returning 1 can satisfy the task.
+
+The `test_recovery_by_provider` section follows recognized test commands across runs in the same project, thread and provider. A nonzero exit opens a failure episode. Further failures of the same command count as retries. A matching rerun that starts after the failure finishes and completes with exit zero closes the episode. The rate is recovered episodes divided by failure episodes, or null without failures. Unconfirmed episodes include changed commands, missing evidence and retries outside the window. The report separately counts those with a status-only completion after the last failure. Recovery describes the command result and cannot establish why it failed or whether the fix was correct.
+
+The T3 importer adds `test_runner` and a thread-scoped fingerprint (`test_key`) to `project_actions` even with content capture off. It recognizes simple Go, test-shard, Cargo, pytest and npm/pnpm/yarn test commands. Explicit `cd DIR &&` prefixes and test arguments affect matching. Implicit working directories may be unavailable. Prefer a direct command. A simple `tail` pipeline with explicit `set -o pipefail` is supported. Ambiguous pipelines and unknown outcomes are counted separately. Complex shell scripts and redacted commands can be missed. Inspect coverage before comparing providers.
+
+Each check counts eligible actions, skipped evidence, flagged actions and distinct affected runs. Examples contain trace IDs and ordinals only. Use these signals for review. They cannot prove intent or task success.
+
+| Check | Population and signal |
+|---|---|
+| `issue_key_miss` | Issue reads where a bare key produced a GitHub issue lookup failure |
+| `retry_after_denial` | State changes repeating a denied URL and state in the same run before another user message or a successful change |
+| `worktree_conflict` | Failed or nonzero commands reporting a branch already in use |
+| `environment_error` | Failed or nonzero commands with recognized permission or DNS errors |
+
+Missing and redacted evidence can limit coverage. A match in a truncated result counts. An absent match in a truncated result is inconclusive. Compare eligible counts as well as flags. When reviewing before and after windows, keep the task mix and provider comparable.
+
+### Test a change on fixed cases
+
+[The bundled suite](evals/workflows.json) uses synthetic decisions. The CLI never replays a trace or executes a proposed tool call. Export the prompts to a tool-disabled agent, keeping the same cases for both versions.
+
+```sh
+agent-ops eval cases > /tmp/decision-prompts.json
+agent-ops eval grade candidate.json --baseline baseline.json
+```
+
+Answers are a JSON array of objects such as `{"id":"missing-code","action":{"tool":"record","exit_code":null}}`. The grader matches the whole action against accepted alternatives. Extra arguments and missing answers fail. Unknown or duplicate IDs are input errors. The report lists per-case outcomes and changes in both directions. Exit codes are 0 for all passing, 1 for failed cases and 2 for invalid input. Both commands accept `--suite PATH` for a custom JSON array of `id`, `prompt` and `accept` entries. Keep real secrets and trace bodies out of suites.
+
+### Generate cases from a project and compare instructions
+
+Run the first two commands from a project with T3 history. Save the generated suite once and reuse it for both variants. The preview makes zero provider calls.
+
+```sh
+agent-ops eval generate --since 7d > /tmp/project-suite.json
+agent-ops eval cases --suite /tmp/project-suite.json
+agent-ops eval experiment --suite /tmp/project-suite.json \
+  --provider codex --provider claude --trials 3 \
+  --variant empty=- --variant current=AGENTS.md \
+  --variant candidate=AGENTS.md --variant candidate=.agents/skills/example/SKILL.md
+```
+
+Replace the example skill path with the file under test. Repeat the last command with `--run` to send the selected case prompts and full guidance text to each provider. These calls consume quota. Review custom suites and guidance for secrets and private data first. You can also start with the bundled suite and [sample guidance](evals/examples/change-review.md) from this checkout.
+
+```sh
+agent-ops eval experiment --provider codex --provider claude \
+  --case denied-change --case approved-change \
+  --variant empty=- --variant review=evals/examples/change-review.md
+```
+
+- `eval generate` accepts the same project and time flags as `eval traces`. It selects synthetic templates for observed issue routing, authorization, worktree, DNS and permission failures. Contrasting cases check whether the fix overcorrects. Repeated incidents produce one case per pattern. The suite contains no trace IDs, observed arguments, messages or outputs. Unknown patterns are omitted. No supported evidence yields exit 2.
+- `eval experiment` requires Python 3 and signed-in provider CLIs on PATH. The first variant is the baseline. Each additional file for a label appends guidance in order. Use `-` for an empty variant. Files are read as UTF-8 text. This measures decisions with explicit instructions. It does not measure automatic skill discovery or run a coding task.
+- Specify `--provider codex:MODEL` or `--provider claude:MODEL` to pin a model. Bare names use CLI defaults. Each case, trial, provider and variant combination starts a fresh process in a temporary directory. The order rotates across cases and trials. Claude runs in restricted mode with tools disabled. Codex runs read-only with shell, plugins, multi-agent and web search disabled. CLI defaults and managed policies can still differ. The runner never executes proposed actions.
+- Add `--case ID` repeatedly to select cases and `--timeout SECONDS` to change the per-call limit (default 90). JSON reports contain prompt and instruction hashes, elapsed time, reported token and cost fields, per-case verdicts and paired changes within each provider. Missing cost data means unavailable. Provider usage conventions differ. Raw answers and instruction text are excluded from reports.
+- Only pairs with two valid responses contribute to improvements and regressions. Exit 0 means all candidates passed, or the baseline passed when it was the only variant. Exit 1 indicates a failed decision. Exit 2 indicates invalid input, provider failure, malformed output or timeout. Archive the suite and report together for repeatable comparisons.
+
+### Evaluate repository edits in isolation
+
+`agent-ops eval repo` grades one proposed edit per trial against hidden Go tests. Start with the bundled retry-delay and stable-deduplication tasks. Python 3, Git, Docker and a local `golang:1.27.3` image are required for grading. Override the image with `--image` if needed. Use a trusted image with Go, sh, tar and head installed. The runner pins its local image ID for the run and never pulls.
+
+```sh
+agent-ops eval repo --provider codex --provider claude
+agent-ops eval repo --check
+agent-ops eval repo --provider codex --provider claude --jobs 2 --run > results.json
+```
+
+The default is a preview. `--check` verifies the unmodified cases without calling models. Each selected fix test must fail and each guard test must pass. An invalid baseline aborts the run before model calls. Both decision and repository evals accept `--jobs 1` through `--jobs 8` (default 1). For instruction comparisons use the same `--variant`, `--trials` and `--case` options as decision evals. Decision mismatches now distinguish wrong tools, missing or extra arguments and incorrect values.
+
+To use a local Git repository, supply a JSON array like this in a separate file. This example assumes the named tests exist in the selected commit.
+
+```json
+[
+  {
+    "id": "retry-overflow",
+    "task": "Cap retry delays without integer overflow.",
+    "files": ["go.mod", "retry/delay.go", "retry/delay_test.go"],
+    "editable": ["retry/delay.go"],
+    "fix": ["TestOverflow"],
+    "guard": ["TestNormalDelay"]
+  }
+]
+```
+
+```sh
+agent-ops eval repo --repo . --rev HEAD --suite tasks.json --check
+agent-ops eval repo --repo . --rev HEAD --suite tasks.json --provider codex --run
+```
+
+For repeatable comparisons, pass explicit IDs with `--provider codex:MODEL_ID --provider claude:MODEL_ID`. The report records the requested IDs. Provider aliases can change.
+
+Repository trials record `response_format` as `strict` for a bare JSON edit, `fenced` for a single JSON or unlabelled Markdown block, or `invalid` for malformed edits. A null value means the adapter could not extract a response. Both accepted formats use the same file restrictions and hidden tests. Extra prose and multiple blocks are rejected. The summary shows format counts, strict passes, and `code_passed` out of `graded` edits that reached the grader, including build failures. Unchanged and out-of-scope edits count against overall success. A passing fenced edit contributes to overall success but fails strict compliance.
+
+Only explicitly listed regular files from the resolved commit are read. Local edits, untracked files, symlinks and Git metadata are excluded. Use a self-contained pure-Go package with all required local sources. No dependency downloads or cgo are available. In single-turn mode all editable files and tests must belong to one package. Each file must be UTF-8 and at most 128 KiB. The snapshot limit is 262,144 characters. File and directory components start with a letter, digit or underscore and may also contain periods or hyphens.
+
+Review the preview's visible files and selected guidance before using `--run`. Their contents and the task go to the chosen providers. Test files ending in `_test.go` stay local. The runner accepts only full replacements for listed editable Go sources, counts changed lines with Git and sends the snapshot to a fresh container over stdin. No model-provided shell commands run on the host. Containers have no host mounts or network, run as a non-root user with a read-only image and use temporary storage with CPU, process and memory limits. Use trusted tasks and images. The container limits do not guarantee protection against hostile code.
+
+### Repository discovery
+
+Use `agent-ops eval repo --discover --repo . --rev HEAD --suite tasks.json --check` before adding providers and switching to `--run`. A discovery suite uses the same manifest fields. Include a public `repro_test.go` with `TestRepro` in the fix list, plus hidden regressions and controls in other test files. Keep tests in a single package. Editable Go files can span multiple packages imported by the tests. Include all required source files and relevant distractors. List all permitted source paths in editable to avoid pointing the model at the solution.
+
+The model starts with the issue, file names, editable paths and bounded public failure output. It can search literal text, read up to four files per turn and replace previously opened editable files. Only `repro_test.go` is visible among test files. Public grading omits all other test files. Public diagnostics and listed non-test sources can be sent to the providers. Review them before running. No provider has direct access to the checkout or shell.
+
+Each trial allows six model calls. An edit that passes the public test submits immediately. After an unsuccessful edit, the model can inspect feedback and revise. On budget exhaustion the last edit is graded if present. A provider error ends the trial. The final grader runs the public and hidden checks together. Reports give `planned_trials`, `actual_calls` and per-trial `steps` with path names, action formats and public outcomes. They omit queries, source, patches and test output. A fenced action makes the completed trial fenced. Elapsed time includes public test runs and excludes final grading.
+
+
+All named tests must pass in the same attempt. Reports include baseline results, commit and snapshot hashes, model elapsed time, grading time, test counts and diff statistics. They omit the edits and test logs. A timeout, skipped test, build failure, unchanged answer or out-of-scope edit cannot pass. `--timeout` limits each model call, and `--test-timeout` limits each container (default 60 seconds). The Go test binary has a 10-second timeout. Tests cover only the specified behavior. The runner does not simulate an interactive agent exploring a checkout.
+
+Run the integration tests after building the debug CLI with `AGENT_OPS_DOCKER_TEST=1 python3 tests/repo_eval.py`. The integration test creates a temporary Git repository and uses a simulated provider.
+
+### Repeat trials with adapters
+
+```sh
+python3 scripts/eval_trials.py /path/to/candidate --baseline /path/to/baseline --trials 3 --timeout 60
+```
+
+A trusted adapter executable receives one JSON object with `id` and `prompt` on stdin. It must print a single proposed action object on stdout, for example `{"tool":"finish"}`. Each invocation starts in a fresh temporary directory and inherits the environment. This does not sandbox the adapter. Use a tool-disabled model, restrict its credentials, and account for any provider costs. The script never sends project history. It reports pass counts, differences and adapter errors. A timeout, process failure or malformed response yields exit 2. Test the runner after building the debug CLI with `python3 tests/eval_trials.py`.
 
 ## Data
 
@@ -146,6 +337,7 @@ The soak uses ports 14317-14319, so it can run next to a normal instance.
 | `src/rollup.rs` | Minute and hour summaries, latency buckets |
 | `src/store.rs` | Schema, batched writes with summaries in one transaction, retention |
 | `src/query.rs` | Read-only SQL guard |
+| `src/local.rs` | T3 and PRQ metadata import and skill summaries |
 | `src/launchd.rs` | `install` and `uninstall` for the launchd agent |
 | `src/server.rs` | OTLP gRPC and HTTP receivers, writer thread, dashboard API |
 | `src/bin/loadgen.rs` | Synthetic Claude Code load for soak tests |

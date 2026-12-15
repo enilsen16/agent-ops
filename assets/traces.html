@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traces &amp; skills · agent-ops</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1117;--panel:#161b22;--line:#30363d;--txt:#e6edf3;--sub:#9baabd;--blue:#79c0ff;--mint:#56d4b2;--bad:#ff928c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:13px/1.55 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1560px;margin:auto;padding:20px 3vw}
+header,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{padding-bottom:16px;border-bottom:1px solid var(--line)}
+a,button{color:var(--blue);cursor:pointer;text-decoration:none}
+a:hover,button:hover{text-decoration:underline}
+h1,h2,p{margin:0}h1{font-size:18px}h2{font-size:15px;font-weight:600}
+button,input,select{font:inherit;background:var(--panel);padding:5px 9px;border:1px solid var(--line);border-radius:6px}
+#notice{margin-left:auto}
+small,p,#notice,.sub{color:var(--sub);font-size:12px}
+section{margin-top:20px}
+.box{border:1px solid var(--line);border-radius:8px;overflow:auto;margin-top:10px;max-height:290px}
+table{border-collapse:collapse;width:100%;white-space:nowrap}
+th,td{padding:7px 12px;text-align:right;border-bottom:1px solid #242d39}
+th{font-size:12px;color:var(--sub);font-weight:500;background:var(--panel);position:sticky;top:0;z-index:1}
+td:first-child,th:first-child{text-align:left}
+tr:last-child td{border:0}
+tbody tr:hover,.selected{background:#192839}
+td button{padding:0;background:none;border:0}
+.bad{color:var(--bad)}.good{color:var(--mint)}.active{color:var(--blue)}
+#summary{font-size:14px;margin-top:14px}
+#summary strong{font-size:19px;color:var(--txt)}
+#grid{display:grid;grid-template-columns:minmax(350px, 2fr) minmax(440px, 3fr);gap:20px}
+#runs,#detail{max-height:670px;min-height:150px}
+#detail>p,#runs>p{padding:14px}
+.run{display:block;border:0;border-radius:0;border-bottom:1px solid var(--line);padding:10px 12px;text-align:left;width:100%;background:transparent;color:inherit}
+.run:hover,.run.selected{background:#192839;text-decoration:none}
+.run span{float:right}
+.run small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.track{background:linear-gradient(90deg,#30363d 1px,transparent 1px) 0 0 / 25% 100%;height:18px;position:relative;min-width:100px}
+.bar{position:absolute;min-width:3px;height:9px;top:5px;border-radius:3px;background:#6bade7}
+.water{table-layout:fixed;min-width:435px}
+.water td,.water th{font-size:12px;padding:5px 8px;overflow:hidden;text-overflow:ellipsis}
+.water td:first-child{width:46%}.water th:first-child{width:46%}.water th:last-child{width:76px}
+.water tbody tr{cursor:pointer}
+.water tr:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+#meta{white-space:pre-wrap;overflow-wrap:anywhere;color:#bdd8f1;font:12px/1.6 ui-monospace,monospace;margin:8px 0}
+#thread{overflow-wrap:anywhere}
+#prq{padding:12px 16px;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+@media(max-width:960px){#grid{display:block}#runs{max-height:320px}main{padding:12px}}
+</style>
+<main>
+<header><a href="/">agent-ops</a><h1>Traces &amp; skills</h1><a href="/otel">Native OTLP ↗</a>
+<select id="range" aria-label="Time range"><option value="1">1 hour</option><option value="24">24 hours</option><option value="168" selected>7 days</option></select>
+<select id="provider" aria-label="Provider"><option value="">All providers</option></select>
+<label><input type="checkbox" id="live" checked> Live</label>
+<button id="refresh">Refresh</button><span id="notice" role="status"></span></header>
+<div class="row" id="summary"></div>
+<section>
+<div class="row"><h2>Skills</h2><button id="reset">All runs</button><span class="sub">One count per skill per run. A file read is indirect evidence. Completion alone doesn’t measure quality.</span></div>
+<div class="box"><table><thead><tr><th>Skill</th><th>Runs</th><th>Explicit runs</th><th>Read only</th><th>Completed</th><th>Failed runs</th><th>Median elapsed¹</th><th>Tool errors / calls</th></tr></thead><tbody id="skills"></tbody></table></div>
+<p>¹ Completed runs only. Select a skill to filter the run list.</p>
+</section>
+<div id="grid">
+<section><div class="row"><h2 id="count">Runs</h2><input type="search" id="search" placeholder="Model, thread, skill…" aria-label="Search runs"><label><input type="checkbox" id="errors"> Errors</label></div><div class="box" id="runs"></div></section>
+<section><div class="row"><h2>Run timeline</h2><span class="sub" id="timing"></span></div>
+<div id="thread" class="sub"></div><div class="box" id="detail"></div><div id="meta"></div></section>
+</div>
+<section id="prq" hidden><h2>PRQ background jobs</h2><div id="reviews"></div><p>Review decisions and weekly snapshots are independent of skill runs.</p></section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+function node(tag,text,cls) {
+  const el=document.createElement(tag);
+  if(text!=null) el.textContent=text;
+  if(cls) el.className=cls;
+  return el;
+}
+function button(text,fn,cls) { const b=node('button',text,cls); b.onclick=fn; return b; }
+const fmt = n => n.toLocaleString();
+const time = ms => new Date(ms).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+const duration = ms => ms<1000 ? ms+' ms' : ms<60000 ? (ms/1000).toFixed(1)+' s' : Math.floor(ms/60000)+'m '+Math.floor(ms%60000/1000)+'s';
+const color = s => s==='failed'?'bad':s==='completed'?'good':s==='running'?'active':'sub';
+let data=[], skill='', selected=location.hash.slice(1), limit=100, generation=0, busy=false;
+async function query(sql) {
+  const to=Date.now();
+  const response=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({sql,from_ms:to-Number($('range').value)*3600000,to_ms:to,max_rows:50000})});
+  const j=await response.json();
+  if(!response.ok || j.truncated) throw Error(j.error||'Too many rows. Select a shorter range.');
+  return j.rows;
+}
+function render(){
+  const rows=data.filter(r=>!$('provider').value || r.provider===$('provider').value);
+  const groups=new Map();
+  for(const r of rows) for(const s of r.skills) {
+    if(!groups.has(s)) groups.set(s,[]);
+    groups.get(s).push(r);
+  }
+  $('summary').replaceChildren();
+  for(const [label,n] of [['runs',rows.length],['with skills',rows.filter(r=>r.skills.length).length],['running',rows.filter(r=>r.status==='running').length],['failed',rows.filter(r=>r.status==='failed').length]]) {
+    const cell=node('span',null,'sub');cell.append(node('strong',fmt(n)),' '+label);$('summary').append(cell);
+  }
+  $('skills').replaceChildren();
+  for(const [s,items] of [...groups].sort((a,b)=>b[1].length-a[1].length)) {
+    const tr=node('tr',null,s===skill?'selected':'');
+    const first=node('td');first.append(button(s,()=>{ skill=skill===s?'':s; chooseFirst(); }));tr.append(first);
+    const invoked=items.filter(r=>r.invoked?.includes(s)).length;
+    const times=items.filter(r=>r.status==='completed').map(r=>r.ms).sort((a,b)=>a-b);
+    const median=times.length?duration(Math.round((times[Math.floor((times.length-1)/2)]+times[Math.floor(times.length/2)])/2)):'—';
+    const total=k=>items.reduce((n,r)=>n+r[k],0);
+    for(const v of [items.length,invoked,items.length-invoked,times.length,items.filter(r=>r.status==='failed').length,median,total('failedTools')+' / '+total('tools')]) tr.append(node('td',v));
+    $('skills').append(tr);
+  }
+  if(!groups.size) {const tr=node('tr');const td=node('td','No completed skill calls or reads in this range.','sub');td.colSpan=8;tr.append(td);$('skills').append(tr);}
+  const term=$('search').value.toLowerCase();
+  const visible=rows.filter(r=>(!skill || r.skills.includes(skill)) && (!$('errors').checked || r.failedTools || r.status==='failed')
+    && [r.thread,r.model,r.provider,r.trace,...r.skills].join(' ').toLowerCase().includes(term));
+  const current=visible.find(r=>r.trace===selected)||visible[0];
+  selected=current?.trace||'';
+  $('count').textContent=(skill||'Runs')+' · '+fmt(visible.length);
+  const list=$('runs');const scroll=list.scrollTop;list.replaceChildren();
+  const end=Math.max(limit,visible.indexOf(current)+1);
+  for(const r of visible.slice(0,end)){
+    const b=button(null,()=>{selected=r.trace; history.replaceState(null,'','#'+selected);render();},'run'+(r===current?' selected':''));
+    b.append(node('span',r.status,color(r.status)),node('b',r.skills.join(', ')||r.model||r.provider),
+      node('small',time(r.start)+' · '+r.provider+' · #'+r.ordinal+' · '+duration(r.ms)+' · '+r.tools+' tools'+(r.failedTools?' · '+r.failedTools+' failed':'')));
+    list.append(b);
+  }
+  if(visible.length>end) list.append(button('Show more',()=>{limit=end+100;render();},'run'));
+  if(!visible.length) list.append(node('p','No matching runs. Check the filters or the --t3-db setting.'));
+  list.scrollTop=scroll;
+  timeline(current).catch(showError);
+}
+async function timeline(r){
+  const ticket=++generation;
+  if(!r){for(const id of ['thread','detail','meta','timing']) $(id).replaceChildren();return;}
+  if(!/^[a-f0-9]{32}$/.test(r.trace)) throw Error('Invalid trace ID');
+  const result=await query("SELECT name,start_ms,end_ms,attrs,span_id,parent_span_id FROM spans WHERE service='t3' AND trace_id='"+r.trace+"' ORDER BY start_ms,end_ms DESC");
+  if(ticket!==generation)return;
+  const spans=result.map(([name,start,end,a,id,parent])=>({name,start,end,a:JSON.parse(a),id,parent}));
+  const first=Math.min(r.start,...spans.map(s=>s.start)),last=Math.max(r.start+r.ms,...spans.map(s=>s.end));
+  const width=Math.max(1,last-first);
+  $('timing').textContent=duration(r.ms)+' · '+spans.length+' spans · '+(r.model||r.provider);
+  $('thread').textContent='Thread '+r.thread+' · run '+r.ordinal;
+  const native=node('a','Native spans for this thread ↗');
+  native.href='/otel?thread='+encodeURIComponent(r.thread);
+  $('thread').append(' · ',native);
+  const box=$('detail'),scroll=box.dataset.id===r.trace?box.scrollTop:0;
+  if(box.dataset.id!==r.trace){box.dataset.span='';$('meta').textContent='Select a span for timing and metadata.';}
+  box.dataset.id=r.trace;
+  const table=node('table',null,'water'),head=table.createTHead().insertRow();
+  for(const h of ['Operation','Elapsed','Duration'])head.append(node('th',h));
+  const body=table.createTBody();
+  for(const s of spans){
+    const tr=body.insertRow();tr.tabIndex=0;
+    const title=s.name+(s.a.skill?' · '+s.a.skill:'');
+    const cell=tr.insertCell();cell.textContent=title;cell.title=title+' · '+s.a.status;
+    cell.style.paddingLeft=(!s.parent?8:s.parent===r.trace.slice(0,16)?18:28)+'px';
+    cell.className=s.a.skill?'good':s.a.status==='failed'?'bad':'';
+    const track=node('div',null,'track'),bar=node('div',null,'bar');
+    bar.style.left=Math.min(99.4,(s.start-first)*100/width)+'%';bar.style.width=(s.end-s.start)*100/width+'%';
+    if(s.a.status==='failed')bar.style.background='var(--bad)';
+    else if(s.a.skill||!s.parent)bar.style.background='var(--mint)';
+    track.append(bar);tr.insertCell().append(track);tr.insertCell().textContent=duration(s.end-s.start);
+    tr.onclick=()=>{
+      body.querySelector('.selected')?.classList.remove('selected');tr.classList.add('selected');box.dataset.span=s.id;
+      $('meta').textContent=title+' · '+time(s.start)+' · +'+duration(s.start-first)+'\n'+JSON.stringify(s.a,null,2);
+      if(s.a.childThread && data.some(x=>x.thread===s.a.childThread)) $('meta').append(button('Open child runs',()=>{reset();$('search').value=s.a.childThread;chooseFirst();}));
+    };
+    tr.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();tr.click();}};
+    if(box.dataset.span===s.id)tr.click();
+  }
+  box.replaceChildren(table);box.scrollTop=scroll;
+}
+function showError(e){$('notice').textContent=e.message;$('notice').className='bad';}
+async function refresh(){
+  if(busy)return;
+  busy=true;
+  try{
+    const roots=await query("SELECT trace_id,session_id,start_ms,end_ms-start_ms,attrs FROM spans WHERE service='t3' AND name='run' AND parent_span_id='' AND start_ms BETWEEN :from AND :to ORDER BY start_ms DESC");
+    data=roots.map(([trace,thread,start,ms,a])=>({trace,thread,start,ms,...JSON.parse(a)}));
+    for(const p of new Set(data.map(r=>r.provider))) if(p && ![...$('provider').options].some(o=>o.value===p)) $('provider').add(new Option(p,p));
+    render();
+    const decisions=await query("SELECT json_extract(attrs,'$.verdict'),count(*) FROM spans WHERE service='prq' AND name='shadow' AND parent_span_id='' AND start_ms BETWEEN :from AND :to GROUP BY 1");
+    const stats=await query("SELECT start_ms,attrs FROM spans WHERE service='prq' AND name='stats' AND parent_span_id='' AND start_ms BETWEEN :from AND :to ORDER BY start_ms DESC LIMIT 1");
+    $('prq').hidden=!decisions.length&&!stats.length;
+    $('reviews').textContent=decisions.map(([k,n])=>fmt(n)+' '+k).join('   ·   ');
+    if(stats.length){const a=JSON.parse(stats[0][1]);$('reviews').append(node('div','Weekly snapshot at '+time(stats[0][0])+' · '+a.merged+' merged · '+a.approvedByAPerson+' approved by a person · '+a.reverts+' reverts'));}
+    $('notice').className='';$('notice').textContent='Updated '+new Date().toLocaleTimeString();
+  }catch(e){showError(e);}finally{busy=false;}
+}
+function chooseFirst(){selected='';limit=100;$('runs').scrollTop=0;history.replaceState(null,'',location.pathname);render();}
+function reset(){skill='';$('search').value='';$('errors').checked=false;$('provider').value='';}
+$('reset').onclick=()=>{reset();chooseFirst();};
+$('search').oninput=$('errors').onchange=chooseFirst;
+$('provider').onchange=()=>{skill='';chooseFirst();};
+$('range').onchange=()=>{skill='';refresh();};
+$('refresh').onclick=refresh;
+refresh();
+setInterval(()=>{if($('live').checked&&!document.hidden)refresh();},15000);
+</script>
+</html>

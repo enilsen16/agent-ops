@@ -1,4 +1,4 @@
-//! OTLP receivers (gRPC and HTTP/protobuf), the single writer thread, and the dashboard/SQL API.
+//! OTLP receivers (gRPC and HTTP protobuf/JSON), the single writer thread, and the dashboard/SQL API.
 
 use crate::convert::{logs_to_events_with, metrics_to_points_with, traces_to_spans_with, Privacy};
 use crate::dashboard::{load_all, Dashboard};
@@ -36,6 +36,7 @@ const READERS: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub local: crate::local::Sources,
     pub db_path: PathBuf,
     pub grpc_addr: SocketAddr,
     pub http_addr: SocketAddr,
@@ -182,25 +183,20 @@ impl TraceService for Grpc {
     }
 }
 
-fn is_protobuf(h: &HeaderMap) -> bool {
-    h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|v| v.starts_with("application/x-protobuf")).unwrap_or(false)
-}
-
-fn otlp_reply(ok: bool) -> Response {
-    if ok {
-        (StatusCode::OK, [(header::CONTENT_TYPE, "application/x-protobuf")], Vec::<u8>::new()).into_response()
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "2")], "writer busy").into_response()
-    }
-}
-
-async fn http_ingest<M: Message + Default>(a: &App, h: &HeaderMap, body: Bytes, f: impl Fn(&App, &M) -> bool) -> Response {
-    if !is_protobuf(h) {
-        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "only application/x-protobuf is supported").into_response();
-    }
-    match M::decode(body) {
-        Ok(req) => otlp_reply(f(a, &req)),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+async fn http_ingest<M: Message + Default + serde::de::DeserializeOwned>(
+    a: &App, h: &HeaderMap, body: Bytes, f: impl Fn(&App, &M) -> bool,
+) -> Response {
+    let mime = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next()).unwrap_or("").trim();
+    let (req, response) = match mime {
+        "application/json" => (serde_json::from_slice::<M>(&body).ok(), "{}"),
+        "application/x-protobuf" => (M::decode(body).ok(), ""),
+        _ => return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
+    };
+    match req {
+        None => (StatusCode::BAD_REQUEST, "invalid OTLP body").into_response(),
+        Some(req) if f(a, &req) => (StatusCode::OK, [(header::CONTENT_TYPE, mime.to_owned())], response).into_response(),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "2")], "writer busy").into_response(),
     }
 }
 
@@ -347,6 +343,8 @@ pub async fn serve(cfg: Config) -> Result<(), Box<dyn std::error::Error + Send +
         .with_state(app.clone());
     let ui = Router::new()
         .route("/", get(index))
+        .route("/otel", get(|| async { axum::response::Html(include_str!("../assets/otel.html")) }))
+        .route("/traces", get(|| async { axum::response::Html(include_str!("../assets/traces.html")) }))
         .route("/assets/echarts.min.js", get(echarts))
         .route("/api/query", post(api_query))
         .route("/api/dashboards", get(api_dashboards))
@@ -367,6 +365,7 @@ pub async fn serve(cfg: Config) -> Result<(), Box<dyn std::error::Error + Send +
         cfg.db_path.display()
     );
 
+    let _local = cfg.local.start(&cfg.db_path, cfg.retention.raw_days)?;
     let grpc_app = app.clone();
     let grpc = tonic::transport::Server::builder()
         .add_service(LogsServiceServer::new(Grpc(grpc_app.clone())).max_decoding_message_size(MAX_BODY))

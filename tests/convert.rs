@@ -135,7 +135,7 @@ fn record_attributes_override_resource_attributes() {
 
 #[test]
 fn metrics_carry_temporality_and_split_known_labels() {
-    let req = metrics("claude-code", vec![
+    let mut req = metrics("claude-code", vec![
         sum_metric("claude_code.token.usage", AggregationTemporality::Delta, vec![
             sum_point(60_000, 0, 1500.0, vec![s("session.id", "s1"), s("model", "m"), s("type", "output")]),
         ]),
@@ -144,7 +144,10 @@ fn metrics_carry_temporality_and_split_known_labels() {
         ]),
         gauge_metric("some.gauge", vec![sum_point(60_000, 0, 3.0, vec![])]),
     ]);
+    let key = "a".repeat(64);
+    req.resource_metrics[0].resource.as_mut().unwrap().attributes.push(s("agent_ops.project", &key));
     let (pts, skipped) = metrics_to_points(&req);
+    assert_eq!(pts[0].attrs["agent_ops.project"], key);
     assert_eq!(skipped, 0);
     assert_eq!(pts.len(), 3);
     assert_eq!(pts[0].name, "claude_code.token.usage");

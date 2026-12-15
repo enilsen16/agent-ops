@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Retro"
+  short_description: "Find recurring agent failures and work worth automating"
+  default_prompt: "Use $agent-retro to review this project’s recent runs and recommend measurable improvements."

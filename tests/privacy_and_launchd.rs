@@ -74,3 +74,18 @@ fn launchd_plist_runs_serve_in_background_and_escapes_xml() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     }
 }
+
+#[test]
+fn content_opt_in_does_not_disable_redaction() {
+    let rec = record(1, "Bearer example123", vec![
+        s("http.request.header.authorization", "example"),
+        s("prompt", "curl -u alice:example https://example.invalid"),
+        s("tool_input", "go test ./pkg"),
+    ]);
+    let privacy = Privacy { keep_identity: true, keep_content: true };
+    let e = &logs_to_events_with(&logs("local", vec![rec]), 0, &privacy)[0];
+    assert_eq!(e.event_name, "[REDACTED]");
+    assert_eq!(e.attrs["http.request.header.authorization"], "[REDACTED]");
+    assert_eq!(e.attrs["prompt"], "[REDACTED]");
+    assert_eq!(e.attrs["tool_input"], "go test ./pkg");
+}

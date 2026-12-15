@@ -91,6 +91,13 @@ CREATE TABLE IF NOT EXISTS metric_points (
 );
 CREATE INDEX IF NOT EXISTS metric_points_ts ON metric_points(ts_ms);
 
+CREATE TABLE IF NOT EXISTS skill_day (
+  day_ms INTEGER NOT NULL, skill TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+  runs INTEGER NOT NULL, invoked INTEGER NOT NULL, completed INTEGER NOT NULL, failed INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL, tools INTEGER NOT NULL, failed_tools INTEGER NOT NULL,
+  PRIMARY KEY(day_ms,skill,provider,model)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS spans (
   trace_id TEXT NOT NULL,
   span_id TEXT NOT NULL,
@@ -105,6 +112,9 @@ CREATE TABLE IF NOT EXISTS spans (
 );
 CREATE INDEX IF NOT EXISTS spans_start ON spans(start_ms);
 CREATE INDEX IF NOT EXISTS spans_trace ON spans(trace_id);
+CREATE INDEX IF NOT EXISTS spans_session ON spans(session_id,start_ms) WHERE session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS events_trace ON events(json_extract(attrs,'$.trace_id'))
+  WHERE json_extract(attrs,'$.trace_id') IS NOT NULL;
 ",
     );
     for g in ["minute", "hour"] {
@@ -164,7 +174,7 @@ impl Store {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         // auto_vacuum only takes effect before the first table exists.
         conn.execute_batch(
             "PRAGMA auto_vacuum=INCREMENTAL;
@@ -175,6 +185,7 @@ impl Store {
              PRAGMA temp_store=FILE;",
         )?;
         conn.execute_batch(&schema_sql())?;
+        crate::redact::migrate(&mut conn)?;
         let state: Vec<(String, Last)> = conn
             .prepare("SELECT series_key, start_ms, value, seen_ms FROM delta_state")?
             .query_map([], |r| Ok((r.get(0)?, Last { start_ms: r.get(1)?, value: r.get(2)?, seen_ms: r.get(3)? })))?
@@ -224,6 +235,7 @@ impl Store {
             st.minute_rows += tx.execute(&format!("DELETE FROM {t}_minute WHERE bucket_ms < ?1"), [min_cut])?;
             st.hour_rows += tx.execute(&format!("DELETE FROM {t}_hour WHERE bucket_ms < ?1"), [hour_cut])?;
         }
+        tx.execute("DELETE FROM skill_day WHERE day_ms < ?1", [min_cut])?;
         tx.execute("DELETE FROM delta_state WHERE seen_ms < ?1", [now_ms - DAY_MS])?;
         tx.commit()?;
         self.conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;")?;
@@ -258,7 +270,7 @@ fn insert_points(tx: &Transaction, points: &[MetricPoint]) -> rusqlite::Result<(
     Ok(())
 }
 
-fn insert_spans(tx: &Transaction, spans: &[Span]) -> rusqlite::Result<()> {
+pub(crate) fn insert_spans(tx: &Transaction, spans: &[Span]) -> rusqlite::Result<()> {
     let mut st = tx.prepare_cached(
         "INSERT INTO spans (trace_id, span_id, parent_span_id, service, name, start_ms, end_ms, status_code, session_id, attrs)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
