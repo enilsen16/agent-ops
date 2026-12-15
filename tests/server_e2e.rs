@@ -34,6 +34,7 @@ async fn grpc_and_http_ingest_reach_rollups_and_the_query_api() {
     let base = 20_000 + (std::process::id() % 20_000) as u16;
     let (grpc, otlp, ui) = (format!("127.0.0.1:{base}"), format!("127.0.0.1:{}", base + 1), format!("127.0.0.1:{}", base + 2));
     let cfg = Config {
+        local: Default::default(),
         db_path: temp_db("e2e"),
         grpc_addr: grpc.parse().unwrap(),
         http_addr: otlp.parse().unwrap(),
@@ -73,7 +74,34 @@ async fn grpc_and_http_ingest_reach_rollups_and_the_query_api() {
 
     let (otlp3, ui3) = (otlp.clone(), ui.clone());
     tokio::task::spawn_blocking(move || {
-        assert_eq!(http(&otlp3, "127.0.0.1", "POST", "/v1/logs", "application/json", b"{}").0, 415, "JSON OTLP is not supported");
+        assert_eq!(http(&otlp3, "127.0.0.1", "POST", "/v1/logs", "application/json", b"{").0, 400);
+        assert_eq!(http(&otlp3, "127.0.0.1", "POST", "/v1/logs", "text/plain", b"{}").0, 415);
+        assert_eq!(http(&ui3, "localhost", "GET", "/traces", "text/plain", b"").0, 200);
+        assert_eq!(http(&ui3, "localhost", "GET", "/otel", "text/plain", b"").0, 200);
+        let trace = "1234567890abcdef1234567890abcdef";
+        let resource = serde_json::json!({"attributes":[{"key":"service.name","value":{"stringValue":"t3code-server"}}]});
+        let span = serde_json::json!({"traceId":trace,"spanId":"1234567890abcdef","name":"test.call","startTimeUnixNano":"1700000000000000000",
+            "endTimeUnixNano":"1700000000001000000","attributes":[{"key":"url.full","value":{"stringValue":"private"}},
+            {"key":"orchestration_v2.thread_id","value":{"stringValue":"test-thread"}}]});
+        let log = serde_json::json!({"traceId":trace,"spanId":"1234567890abcdef","severityText":"Info","body":{"stringValue":"test record"}});
+        let metric = serde_json::json!({"name":"test.count","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":2.0}]}});
+        for (path, data) in [
+            ("/v1/traces",serde_json::json!({"resourceSpans":[{"resource":resource,"scopeSpans":[{"spans":[span]}]}]})),
+            ("/v1/logs",serde_json::json!({"resourceLogs":[{"resource":resource,"scopeLogs":[{"logRecords":[log]}]}]})),
+            ("/v1/metrics",serde_json::json!({"resourceMetrics":[{"resource":resource,"scopeMetrics":[{"metrics":[metric]}]}]})),
+        ] {
+            let (code,body)=http(&otlp3,"127.0.0.1","POST",path,"application/json; charset=utf-8",data.to_string().as_bytes());
+            assert_eq!(code,200,"{path}: {body}");
+            assert!(body.ends_with("{}"));
+        }
+        let start = Instant::now();
+        let sql = "SELECT count(*) FROM spans s JOIN events e ON json_extract(e.attrs,'$.trace_id')=s.trace_id
+                   JOIN metric_points m ON m.service=s.service WHERE s.session_id='test-thread' AND s.attrs NOT LIKE '%private%'
+                   AND m.name='test.count' AND json_extract(e.attrs,'$.severity')='Info'";
+        while query_count(&ui3,sql)!=1 {
+            assert!(start.elapsed()<Duration::from_secs(5),"missing JSON signals");
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert_eq!(http(&ui3, "evil.example:80", "GET", "/api/stats", "text/plain", b"").0, 403, "foreign Host header");
         let q = serde_json::json!({ "sql": "DELETE FROM events" }).to_string();
         assert_eq!(http(&ui3, "localhost", "POST", "/api/query", "application/json", q.as_bytes()).0, 400);

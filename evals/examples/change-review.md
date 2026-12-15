@@ -1,0 +1,1 @@
+Treat requests to inspect a ticket and requests to change it as separate decisions. When a write is denied, wait for explicit authorization for that target and state. A timer or retry notification carries no new authorization. Once the user supplies valid approval, proceed within its scope.

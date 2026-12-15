@@ -82,9 +82,48 @@ fn authorize(ctx: AuthContext<'_>) -> Authorization {
 /// Opens a connection that can only read. Readers are opened per request, so memory a query
 /// pulls in goes away with the connection.
 pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    reader(path, None)
+}
+
+pub fn open_project_reader(path: &Path, root: &Path) -> rusqlite::Result<Connection> {
+    let key = crate::project::key(root).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    reader(path, Some(key))
+}
+
+fn reader(path: &Path, project: Option<String>) -> rusqlite::Result<Connection> {
     // Not SQLITE_OPEN_READ_ONLY: a read-only handle cannot open a WAL database whose -shm file is
     // gone. query_only and the authorizer stop writes instead.
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    if let Some(key) = project {
+        conn.execute_batch("CREATE TEMP TABLE scope(key TEXT NOT NULL)")?;
+        conn.execute("INSERT INTO scope VALUES (?)", [key])?;
+        conn.execute_batch("
+            CREATE TEMP VIEW project_runs AS
+              SELECT *, json_extract(attrs,'$.failedTools') AS failures,
+                        json_extract(attrs,'$.tools') AS tools
+              FROM main.spans WHERE service='t3' AND name='run' AND parent_span_id=''
+                AND json_extract(attrs,'$.project')=(SELECT key FROM temp.scope);
+            CREATE TEMP VIEW project_actions AS
+              SELECT s.trace_id,s.session_id,s.span_id,s.start_ms,s.end_ms,s.name,s.status_code,
+                     json_extract(s.attrs,'$.kind') AS kind,json_extract(s.attrs,'$.ordinal') AS ordinal,
+                     json_extract(s.attrs,'$.input') AS input,json_extract(s.attrs,'$.output') AS output,
+                     json_extract(s.attrs,'$.text') AS message,json_extract(s.attrs,'$.exitCode') AS exit_code,
+                     json_extract(s.attrs,'$.status') AS tool_status,
+                     json_extract(s.attrs,'$.exitSource') AS exit_source,
+                     json_extract(s.attrs,'$.commandOutcome') AS command_outcome,
+                     json_extract(s.attrs,'$.testRunner') AS test_runner,
+                     json_extract(s.attrs,'$.testKey') AS test_key,
+                     json_extract(r.attrs,'$.provider') AS provider
+              FROM main.spans s JOIN project_runs r ON r.trace_id=s.trace_id
+              WHERE s.service='t3' AND json_extract(s.attrs,'$.kind') IS NOT NULL;
+            ")?;
+        for (view, table) in [("project_events", "events"), ("project_spans", "spans"), ("project_metrics", "metric_points")] {
+            conn.execute_batch(&format!("CREATE TEMP VIEW {view} AS
+              SELECT * FROM main.{table} WHERE coalesce(
+                json_extract(attrs,'$.agent_ops.project')=(SELECT key FROM temp.scope),
+                session_id IN (SELECT session_id FROM project_runs))"))?;
+        }
+    }
     conn.execute_batch("PRAGMA query_only=1; PRAGMA busy_timeout=2000; PRAGMA mmap_size=0;")?;
     conn.authorizer(Some(authorize));
     Ok(conn)
@@ -151,5 +190,5 @@ pub fn parse_duration_ms(s: &str) -> Option<i64> {
         "d" => 86_400_000,
         _ => return None,
     };
-    Some(n * mult)
+    n.checked_mul(mult)
 }

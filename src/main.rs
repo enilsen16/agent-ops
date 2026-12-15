@@ -1,3 +1,4 @@
+mod runner;
 use agent_ops::convert::Privacy;
 use agent_ops::launchd;
 use agent_ops::query::{open_reader, parse_duration_ms, run, QueryOpts};
@@ -11,9 +12,17 @@ const USAGE: &str = "agent-ops: local OpenTelemetry store and dashboards for cod
 USAGE:
   agent-ops serve  [--db PATH] [--grpc ADDR] [--http ADDR] [--ui ADDR] [--allow-remote]
                    [--raw-days N] [--minute-days N] [--hour-days N] [--dashboards DIR]
-                   [--keep-identity] [--keep-content]
+                   [--keep-identity] [--keep-content] [--t3-db PATH] [--t3-actions | --t3-actions-for PATH] [--prq-dir DIR]
   agent-ops install [serve flags]   run serve at login as a launchd agent (logs: ~/Library/Logs/agent-ops.log)
   agent-ops uninstall
+  agent-ops eval traces|generate [--root PATH] [--db PATH] [--since 7d] [--until-ms N]
+  agent-ops eval cases [--suite PATH]
+  agent-ops eval repo [--suite PATH --repo PATH --rev REF] [--check | --run] [--help]
+  agent-ops eval experiment --provider NAME[:MODEL] --variant NAME=PATH [--run] [--help]
+  agent-ops eval trials ADAPTER [--baseline PATH] [--suite PATH] [--trials N] [--timeout S]
+  agent-ops eval grade ANSWERS.json [--baseline PATH] [--suite PATH]
+  agent-ops project-id               print local project key for OTLP
+  agent-ops project [--root PATH] [sql flags] \"SELECT * FROM project_runs\"
   agent-ops sql    [--db PATH] [--since 6h] [--max-rows N] [--timeout-s N] \"SELECT ...\"
   agent-ops schema [--db PATH]
   agent-ops prune  [--db PATH] [--raw-days N] [--minute-days N] [--hour-days N]
@@ -93,12 +102,27 @@ fn main() {
                 grpc_addr: addr(&mut a, "--grpc", "127.0.0.1:4317"),
                 http_addr: addr(&mut a, "--http", "127.0.0.1:4318"),
                 ui_addr: addr(&mut a, "--ui", "127.0.0.1:4319"),
+                local: agent_ops::local::Sources {
+                    actions: a.flag("--t3-actions"),
+                    action_project: a.opt("--t3-actions-for").map(|path| {
+                        agent_ops::project::key(std::path::Path::new(&path))
+                            .unwrap_or_else(|e| die(&format!("--t3-actions-for: {e}")))
+                    }),
+                    t3_db: a.opt("--t3-db").map(PathBuf::from),
+                    prq_dir: a.opt("--prq-dir").map(PathBuf::from),
+                },
                 allow_remote: a.flag("--allow-remote"),
                 retention: retention(&mut a),
                 flush_interval: Duration::from_millis(a.num("--flush-ms", 2_000) as u64),
                 dashboards_dir: Some(a.opt("--dashboards").map(PathBuf::from).unwrap_or_else(|| home().join(".config/agent-ops/dashboards"))),
                 privacy: Privacy { keep_identity: a.flag("--keep-identity"), keep_content: a.flag("--keep-content") },
             };
+            if cfg.local.actions && cfg.local.action_project.is_some() {
+                die("choose either --t3-actions or --t3-actions-for PATH");
+            }
+            if (cfg.local.actions || cfg.local.action_project.is_some()) && cfg.local.t3_db.is_none() {
+                die("action capture requires --t3-db");
+            }
             if let Some(x) = a.rest.first() {
                 die(&format!("unknown argument {x}"));
             }
@@ -107,7 +131,50 @@ fn main() {
                 die(&e.to_string());
             }
         }
-        "sql" => {
+        "eval" => {
+            let mode = if a.rest.is_empty() { die("eval: expected traces, generate, cases, grade, experiment, trials or repo"); } else { a.rest.remove(0) };
+            let (result, passed) = match mode.as_str() {
+                "experiment" | "repo" | "trials" => {
+                    let (report, code) = runner::run(&mode, a.rest).unwrap_or_else(|e| die(&e.to_string()));
+                    println!("{report:#}");
+                    std::process::exit(code);
+                }
+                "traces" | "generate" => {
+                    let root = PathBuf::from(a.opt("--root").unwrap_or_else(|| ".".into()));
+                    let path = db_path(&mut a);
+                    let to = a.num("--until-ms", agent_ops::now_ms());
+                    let window = parse_duration_ms(&a.opt("--since").unwrap_or_else(|| "7d".into()))
+                        .filter(|n| *n > 0 && *n <= to).unwrap_or_else(|| die("invalid eval time window"));
+                    if !a.rest.is_empty() { die("eval traces: unexpected arguments"); }
+                    let conn = agent_ops::query::open_project_reader(&path, &root).unwrap_or_else(|e| die(&e.to_string()));
+                    let report = agent_ops::eval::traces(&conn, to-window, to).unwrap_or_else(|e| die(&e.to_string()));
+                    if mode == "generate" {
+                        (agent_ops::eval::generate(&report).unwrap_or_else(|e| die(&e.to_string())), true)
+                    } else { (report, true) }
+                }
+                "cases" | "grade" => {
+                    let suite = a.opt("--suite").map(PathBuf::from);
+                    let cases = agent_ops::eval::Suite::load(suite.as_deref()).unwrap_or_else(|e| die(&e.to_string()));
+                    if mode == "cases" {
+                        if !a.rest.is_empty() { die("eval cases: unexpected arguments"); }
+                        (cases.prompts(), true)
+                    } else {
+                        let baseline = a.opt("--baseline").map(PathBuf::from);
+                        let [answers] = a.rest.as_slice() else { die("eval grade: expected one answers file"); };
+                        cases.grade(std::path::Path::new(answers), baseline.as_deref()).unwrap_or_else(|e| die(&e.to_string()))
+                    }
+                }
+                _ => die("eval: expected traces, generate, cases, grade, experiment, trials or repo"),
+            };
+            println!("{}", serde_json::to_string_pretty(&result).expect("serialize"));
+            if !passed { std::process::exit(1); }
+        }
+        "project-id" => {
+            if !a.rest.is_empty() { die("project-id takes no arguments"); }
+            println!("{}", agent_ops::project::key(std::path::Path::new(".")).unwrap_or_else(|e| die(&e.to_string())));
+        }
+        "sql" | "project" => {
+            let root = (cmd == "project").then(|| PathBuf::from(a.opt("--root").unwrap_or_else(|| ".".into())));
             let path = db_path(&mut a);
             let since = a.opt("--since").map(|s| parse_duration_ms(&s).unwrap_or_else(|| die("--since: use e.g. 90m, 6h, 7d")));
             let max_rows = a.num("--max-rows", 1_000) as usize;
@@ -120,7 +187,10 @@ fn main() {
             };
             let now = agent_ops::now_ms();
             let opts = QueryOpts { max_rows, timeout, from_ms: since.map(|s| now - s), to_ms: Some(now), bucket_ms: Some(bucket) };
-            let conn = open_reader(&path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+            let conn = match root {
+                Some(dir) => agent_ops::query::open_project_reader(&path, &dir),
+                None => open_reader(&path),
+            }.unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
             match run(&conn, &sql, &opts) {
                 Ok(r) => println!("{}", serde_json::to_string(&r).expect("serialize")),
                 Err(e) => die(&e.to_string()),
