@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Native OTLP · agent-ops</title>
+<style>
+:root{color-scheme:dark;--line:#30363d;--blue:#79c0ff;--sub:#9baabd}
+*{box-sizing:border-box}
+body{background:#0d1117;color:#e6edf3;font:13px/1.55 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums;max-width:1560px;margin:0 auto;padding:20px 3vw}
+header,form{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:18px}
+header{border-bottom:1px solid var(--line);padding-bottom:16px}
+h1,h2{font-size:18px;margin:0}h2{font-size:15px}
+button,input,select{background:#161b22;border:1px solid var(--line);font:inherit;border-radius:6px;padding:5px 10px}
+button,a{color:var(--blue);cursor:pointer;text-decoration:none}
+button:hover,a:hover{text-decoration:underline}
+#term{min-width:210px;flex:1}
+#status{margin-left:auto}p,#status,th{color:var(--sub)}
+.box{overflow:auto;border:1px solid var(--line);border-radius:8px;max-height:44vh;margin:10px 0 20px}
+table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}
+th,td{padding:6px 10px;border-bottom:1px solid #242d39;max-width:420px;overflow:hidden;text-overflow:ellipsis}
+th{font-size:12px;background:#161b22;position:sticky;top:0;z-index:1}
+tbody tr{cursor:pointer}tbody tr:hover,.active{background:#192839}
+.error{color:#ff928c}pre{overflow-wrap:anywhere;white-space:pre-wrap;color:#bdd8f1;font:12px/1.5 ui-monospace,monospace}
+.bar{min-width:160px;height:10px;background:#242d39;border-radius:3px}
+.bar div{position:relative;min-width:2px;background:#56d4b2;height:100%;border-radius:3px}
+</style>
+<header><a href="/">agent-ops</a><a href="/traces">Traces &amp; skills</a><h1>Native OTLP</h1><span id="status" role="status"></span></header>
+<form id="filters">
+<select id="signal" aria-label="Signal"><option>Spans</option><option>Logs</option><option>Metrics</option></select>
+<select id="range" aria-label="Look back"><option value="15">15 min</option><option value="60">1 hour</option><option value="1440">24 hours</option><option value="10080">7 days</option></select>
+<input id="term" type="search" placeholder="Operation, service or exact trace ID" aria-label="Search">
+<label><input type="checkbox" id="errors"> Errors</label>
+<label><input type="checkbox" id="live" checked> Live</label><button>Refresh</button><a href="/otel">Reset</a>
+</form>
+<p id="scope"></p><div class="box" id="results"></div>
+<h2 id="caption">Select a span or log to inspect its trace</h2>
+<div id="trace"></div><pre id="metadata"></pre>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const thread=new URLSearchParams(location.search).get('thread');
+const field=s=>"'"+s.replaceAll("'","''")+"'";
+const time=ms=>new Date(ms).toLocaleString();
+const hex=s=>/^[0-9a-f]{32}$/.test(s);
+const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text??'';return n;};
+let generation=0,detail=0;
+if(thread)$('range').value='10080';
+async function query(sql){
+ const to=Date.now(),from=to-Number($('range').value)*60000;
+ const res=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sql,from_ms:from,to_ms:to,max_rows:50000})});
+ const data=await res.json();
+ if(!res.ok||data.truncated)throw Error(data.error||'Trace exceeds 50,000 rows');
+ return data.rows;
+}
+function table(head,rows,click){
+ const t=el('table'),h=t.createTHead().insertRow();
+ for(const name of head)h.append(el('th',name));
+ const body=t.createTBody();
+ rows.forEach((row,i)=>{
+  const tr=body.insertRow();tr.tabIndex=0;
+  for(const v of row){
+   const cell=tr.insertCell();
+   if(v instanceof Node)cell.append(v);
+   else {cell.textContent=v??'—';cell.title=cell.textContent;}
+   if(v==='Error'||v==='ERROR'||v==='Fatal')cell.className='error';
+  }
+  tr.onclick=()=>{body.querySelector('.active')?.classList.remove('active');tr.classList.add('active');click(i);};
+  tr.onkeydown=e=>{if(e.key==='Enter')tr.click();};
+ });
+ return t;
+}
+const info=r=>JSON.stringify({service:r[1],operation:r[2],traceId:r[3],spanId:r[4],...JSON.parse(r[5])},null,2);
+function error(e){$('status').textContent=e.message;}
+const span="SELECT start_ms,service,name,trace_id,span_id,attrs,end_ms-start_ms,status_code,parent_span_id FROM spans";
+const log="SELECT ts_ms,service,event_name,json_extract(attrs,'$.trace_id'),json_extract(attrs,'$.span_id'),attrs,json_extract(attrs,'$.severity') FROM events";
+async function openTrace(row){
+ const id=row[3],ticket=++detail;
+ $('metadata').textContent=info(row);$('trace').replaceChildren();
+ $('caption').textContent=hex(id)?'Trace '+id:'Record details';
+ if(!hex(id))return;
+ const [spans,logs]=await Promise.all([query(span+" WHERE trace_id="+field(id)+" ORDER BY start_ms,end_ms DESC"),query(log+" WHERE json_extract(attrs,'$.trace_id')="+field(id)+" ORDER BY ts_ms")]);
+ if(ticket!==detail)return;
+ const all=[...spans,...logs].sort((a,b)=>a[0]-b[0]);
+ const start=all[0]?.[0],width=Math.max(1,...all.map(r=>r[0]+(r.length===9?r[6]:0)-start));
+ const rows=all.map(r=>{
+  const isSpan=r.length===9;
+  const track=el('div'),bar=el('div');track.className='bar';track.append(bar);
+  bar.style.left=Math.min(99,(r[0]-start)*100/width)+'%';bar.style.width=(isSpan?r[6]:0)*100/width+'%';
+  if(!isSpan)bar.style.background='#79c0ff';else if(r[7]===2)bar.style.background='#ff928c';
+  return ['+'+(r[0]-start)+' ms',r[1],r[2],track,isSpan?r[6]+' ms':r[6],isSpan?r[8]:r[4]];
+ });
+ const box=el('div');box.className='box';box.append(table(['Offset','Service','Span or log','Timeline','Duration / level','Parent / log span'],rows,i=>{$('metadata').textContent=info(all[i]);}));
+ $('trace').append(box);
+}
+async function refresh(){
+ const ticket=++generation,mode=$('signal').selectedIndex,term=$('term').value.trim();
+ const ts=mode===0?'start_ms':'ts_ms',name=['name','event_name','name'][mode];
+ $('errors').disabled=mode===2;
+ let sql=[span,log,"SELECT ts_ms,service,name,NULL,NULL,attrs,value FROM metric_points"][mode]+
+   " WHERE service NOT IN ('t3','prq') AND "+ts+" BETWEEN :from AND :to";
+ if(thread)sql+=" AND session_id="+field(thread);
+ if(term)sql+=hex(term)&&mode!==2?" AND "+(mode===0?'trace_id':"json_extract(attrs,'$.trace_id')")+'='+field(term):
+   " AND instr(lower(service || ' ' || "+name+"),lower("+field(term)+"))>0";
+ if($('errors').checked&&mode!==2)sql+=mode===0?' AND status_code=2':" AND lower(json_extract(attrs,'$.severity')) IN ('error','fatal')";
+ const data=await query(sql+' ORDER BY '+ts+' DESC LIMIT 300');
+ if(ticket!==generation)return;
+ $('scope').textContent=(thread?'Thread '+thread+' · only records carrying this thread ID · ':'')+'Latest '+data.length+' records. Select a row for details.';
+ $('results').replaceChildren(table(['Time','Service',['Span','Log','Metric'][mode],['Duration','Level','Value'][mode],'Status','Trace ID'],
+ data.map(r=>[time(r[0]),r[1],r[2],mode===0?r[6]+' ms':r[6],mode===0?['Unset','OK','Error'][r[7]]:null,r[3]]),i=>openTrace(data[i]).catch(error)));
+ if(!data.length)$('results').append(el('p','No matching data. T3 loads saved OTLP endpoints at startup.'));
+ $('status').textContent='Updated '+new Date().toLocaleTimeString();
+}
+const reload=()=>refresh().catch(error);
+$('filters').onsubmit=e=>{e.preventDefault();reload();};
+$('signal').onchange=$('range').onchange=$('errors').onchange=reload;
+setInterval(()=>{if($('live').checked&&!document.hidden)reload();},15000);
+reload();
+</script>
+</html>

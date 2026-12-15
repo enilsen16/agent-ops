@@ -58,7 +58,7 @@ pub fn normalize_event_name(raw: &str) -> String {
 
 fn any_to_json(v: &AnyValue) -> Value {
     match &v.value {
-        Some(any_value::Value::StringValue(s)) => Value::String(cap(s)),
+        Some(any_value::Value::StringValue(s)) => Value::String(cap(crate::redact::clean(s))),
         Some(any_value::Value::BoolValue(b)) => Value::Bool(*b),
         Some(any_value::Value::IntValue(i)) => Value::from(*i),
         Some(any_value::Value::DoubleValue(d)) => serde_json::Number::from_f64(*d).map(Value::Number).unwrap_or(Value::Null),
@@ -81,10 +81,18 @@ fn cap(s: &str) -> String {
     out
 }
 
+fn attribute_value(kv: &KeyValue) -> Value {
+    if crate::redact::sensitive(&kv.key) {
+        Value::String(crate::redact::MASK.into())
+    } else {
+        kv.value.as_ref().map(any_to_json).unwrap_or(Value::Null)
+    }
+}
+
 fn kvs_to_map(kvs: &[KeyValue]) -> Map<String, Value> {
     let mut m = Map::new();
     for kv in kvs {
-        m.insert(kv.key.clone(), kv.value.as_ref().map(any_to_json).unwrap_or(Value::Null));
+        m.insert(kv.key.clone(), attribute_value(kv));
     }
     m
 }
@@ -102,7 +110,7 @@ fn scrubbed(kvs: &[KeyValue], p: &Privacy) -> Map<String, Value> {
                 continue;
             }
         }
-        m.insert(kv.key.clone(), kv.value.as_ref().map(any_to_json).unwrap_or(Value::Null));
+        m.insert(kv.key.clone(), attribute_value(kv));
     }
     m
 }
@@ -168,6 +176,33 @@ fn nanos_to_ms(n: u64) -> i64 {
     (n / 1_000_000) as i64
 }
 
+// T3 includes SQL text, URLs, process arguments and exception messages in
+// some spans. Keep correlation fields and measurements, not arbitrary payloads.
+fn t3_metadata(attrs: &mut Map<String, Value>, service: &str, pv: &Privacy) -> Option<String> {
+    if !service.starts_with("t3code-") { return None; }
+    if !pv.keep_content {
+        attrs.retain(|key, v| (key == "agent_ops.project" && v.as_str().is_some_and(|s| s.len()==64 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+            || v.is_number() || v.is_boolean() || matches!(key.as_str(),
+            "orchestration_v2.thread_id" | "orchestration_v2.run_id" | "orchestration_v2.command_type" |
+            "threadId" | "runId" | "thread.id" | "t3.thread.id" | "rpc.method" | "rpc.system" |
+            "rpc.system.name" | "mcp.method.name" | "http.request.method" | "http.route" |
+            "db.system.name" | "git.operation" | "service.name" | "service.version" |
+            "provider" | "model" | "exception.type" | "error.type" | "channel" | "event.name" |
+            "operation" | "component" | "method" | "status" | "type" | "kind"));
+    }
+    ["orchestration_v2.thread_id", "threadId", "thread.id", "t3.thread.id"].iter()
+        .find_map(|k| attrs.get(*k)?.as_str().map(String::from))
+}
+
+fn inherit_project(attrs: &mut Map<String, Value>, resource: &Map<String, Value>) {
+    const KEY: &str = "agent_ops.project";
+    if let Some(Value::String(key)) = resource.get(KEY) {
+        if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            attrs.entry(KEY).or_insert_with(|| Value::String(key.clone()));
+        }
+    }
+}
+
 fn service_of(resource_attrs: &Map<String, Value>) -> String {
     resource_attrs.get("service.name").and_then(|v| v.as_str()).unwrap_or("unknown").to_string()
 }
@@ -187,6 +222,10 @@ pub fn logs_to_events_with(req: &ExportLogsServiceRequest, now_ms: i64, pv: &Pri
                 for (k, v) in scrubbed(&rec.attributes, pv) {
                     attrs.insert(k, v);
                 }
+                let thread = t3_metadata(&mut attrs, &service, pv);
+                if !rec.trace_id.is_empty() { attrs.insert("trace_id".into(), Value::String(hex(&rec.trace_id))); }
+                if !rec.span_id.is_empty() { attrs.insert("span_id".into(), Value::String(hex(&rec.span_id))); }
+                if !rec.severity_text.is_empty() { attrs.insert("severity".into(), Value::String(rec.severity_text.clone())); }
                 let body_name = rec.body.as_ref().and_then(|b| match &b.value {
                     Some(any_value::Value::StringValue(s)) => Some(s.clone()),
                     _ => None,
@@ -195,7 +234,12 @@ pub fn logs_to_events_with(req: &ExportLogsServiceRequest, now_ms: i64, pv: &Pri
                 // Codex logs through tracing, whose OTLP bridge fills the record name from source
                 // metadata, so the event.name attribute is the reliable name.
                 let record_name = (!rec.event_name.is_empty()).then(|| rec.event_name.clone());
-                let raw_name = attr_name.or(record_name).or(body_name).unwrap_or_default();
+                let raw_name = if service.starts_with("t3code-") && !pv.keep_content {
+                    // Only use short, static-looking log labels. Do not stringify complex bodies.
+                    attr_name.or(record_name).or(body_name.filter(|s| s.len() <= 100 &&
+                        s.bytes().all(|b| b.is_ascii_alphabetic() || b" .-_".contains(&b))))
+                        .unwrap_or_else(|| "log".into())
+                } else { attr_name.or(record_name).or(body_name).unwrap_or_default() };
                 // Codex input_token_count includes cached tokens; Claude Code input_tokens does not.
                 let input_includes_cached = attrs.contains_key("input_token_count") && !attrs.contains_key("input_tokens");
                 let ts_ms = if rec.time_unix_nano > 0 {
@@ -208,8 +252,8 @@ pub fn logs_to_events_with(req: &ExportLogsServiceRequest, now_ms: i64, pv: &Pri
                 let mut e = Event {
                     ts_ms,
                     service: service.clone(),
-                    event_name: normalize_event_name(&raw_name),
-                    session_id: take_str(&mut attrs, &SESSION_KEYS),
+                    event_name: normalize_event_name(crate::redact::clean(&raw_name)),
+                    session_id: take_str(&mut attrs, &SESSION_KEYS).or(thread),
                     model: take_str(&mut attrs, &MODEL_KEYS),
                     tool_name: take_str(&mut attrs, &TOOL_KEYS),
                     success: take_bool(&mut attrs, &SUCCESS_KEYS),
@@ -284,13 +328,15 @@ pub fn metrics_to_points_with(req: &ExportMetricsServiceRequest, pv: &Privacy) -
                 };
                 for p in points {
                     let mut attrs = scrubbed(&p.attributes, pv);
+                    inherit_project(&mut attrs, &res);
+                    let thread = t3_metadata(&mut attrs, &service, pv);
                     out.push(RawPoint {
                         ts_ms: nanos_to_ms(p.time_unix_nano),
                         start_ms: nanos_to_ms(p.start_time_unix_nano),
                         service: service.clone(),
-                        name: m.name.clone(),
+                        name: crate::redact::clean(&m.name).into(),
                         temporality,
-                        session_id: take_str(&mut attrs, &SESSION_KEYS),
+                        session_id: take_str(&mut attrs, &SESSION_KEYS).or(thread),
                         model: take_str(&mut attrs, &MODEL_KEYS),
                         kind: take_str(&mut attrs, &["type"]),
                         value: point_value(p),
@@ -319,16 +365,23 @@ pub fn traces_to_spans_with(req: &ExportTraceServiceRequest, pv: &Privacy) -> Ve
         for ss in &rs.scope_spans {
             for sp in &ss.spans {
                 let mut attrs = scrubbed(&sp.attributes, pv);
+                inherit_project(&mut attrs, &res);
+                let thread = t3_metadata(&mut attrs, &service, pv);
+                if !sp.events.is_empty() { attrs.insert("otel.event_count".into(), Value::from(sp.events.len())); }
+                if !sp.links.is_empty() {
+                    attrs.insert("otel.links".into(), Value::Array(sp.links.iter().map(|l|
+                        serde_json::json!({"trace_id":hex(&l.trace_id),"span_id":hex(&l.span_id)})).collect()));
+                }
                 out.push(Span {
                     trace_id: hex(&sp.trace_id),
                     span_id: hex(&sp.span_id),
                     parent_span_id: hex(&sp.parent_span_id),
                     service: service.clone(),
-                    name: sp.name.clone(),
+                    name: crate::redact::clean(&sp.name).into(),
                     start_ms: nanos_to_ms(sp.start_time_unix_nano),
                     end_ms: nanos_to_ms(sp.end_time_unix_nano),
                     status_code: sp.status.as_ref().map(|s| s.code).unwrap_or(0),
-                    session_id: take_str(&mut attrs, &SESSION_KEYS),
+                    session_id: take_str(&mut attrs, &SESSION_KEYS).or(thread),
                     attrs,
                 });
             }

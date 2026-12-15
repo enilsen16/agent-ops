@@ -1,10 +1,14 @@
 pub mod convert;
 pub mod dashboard;
 pub mod delta;
+pub mod eval;
 pub mod launchd;
+pub mod local;
 pub mod model;
 pub mod net;
+pub mod project;
 pub mod query;
+mod redact;
 pub mod rollup;
 pub mod server;
 pub mod store;
