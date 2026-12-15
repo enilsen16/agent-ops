@@ -179,14 +179,14 @@ agent-ops eval experiment --provider codex --provider claude \
 ```
 
 - `eval generate` accepts the same project and time flags as `eval traces`. It selects synthetic templates for observed issue routing, authorization, worktree, DNS and permission failures. Contrasting cases check whether the fix overcorrects. Repeated incidents produce one case per pattern. The suite contains no trace IDs, observed arguments, messages or outputs. Unknown patterns are omitted. No supported evidence yields exit 2.
-- `eval experiment` requires Python 3 and signed-in provider CLIs on PATH. The first variant is the baseline. Each additional file for a label appends guidance in order. Use `-` for an empty variant. Files are read as UTF-8 text. This measures decisions with explicit instructions. It does not measure automatic skill discovery or run a coding task.
+- `eval experiment` requires signed-in provider CLIs on PATH. The first variant is the baseline. Each additional file for a label appends guidance in order. Use `-` for an empty variant. Files are read as UTF-8 text. This measures decisions with explicit instructions. It does not measure automatic skill discovery or run a coding task.
 - Specify `--provider codex:MODEL` or `--provider claude:MODEL` to pin a model. Bare names use CLI defaults. Each case, trial, provider and variant combination starts a fresh process in a temporary directory. The order rotates across cases and trials. Claude runs in restricted mode with tools disabled. Codex runs read-only with shell, plugins, multi-agent and web search disabled. CLI defaults and managed policies can still differ. The runner never executes proposed actions.
 - Add `--case ID` repeatedly to select cases and `--timeout SECONDS` to change the per-call limit (default 90). JSON reports contain prompt and instruction hashes, elapsed time, reported token and cost fields, per-case verdicts and paired changes within each provider. Missing cost data means unavailable. Provider usage conventions differ. Raw answers and instruction text are excluded from reports.
 - Only pairs with two valid responses contribute to improvements and regressions. Exit 0 means all candidates passed, or the baseline passed when it was the only variant. Exit 1 indicates a failed decision. Exit 2 indicates invalid input, provider failure, malformed output or timeout. Archive the suite and report together for repeatable comparisons.
 
 ### Evaluate repository edits in isolation
 
-`agent-ops eval repo` grades one proposed edit per trial against hidden Go tests. Start with the bundled retry-delay and stable-deduplication tasks. Python 3, Git, Docker and a local `golang:1.27.3` image are required for grading. Override the image with `--image` if needed. Use a trusted image with Go, sh, tar and head installed. The runner pins its local image ID for the run and never pulls.
+`agent-ops eval repo` grades one proposed edit per trial against hidden Go tests. Start with the bundled retry-delay and stable-deduplication tasks. Git, Docker and a local `golang:1.27.3` image are required for grading. Override the image with `--image` if needed. Use a trusted image with Go, sh, tar and head installed. The runner pins its local image ID for the run and never pulls.
 
 ```sh
 agent-ops eval repo --provider codex --provider claude
@@ -235,15 +235,15 @@ Each trial allows six model calls. An edit that passes the public test submits i
 
 All named tests must pass in the same attempt. Reports include baseline results, commit and snapshot hashes, model elapsed time, grading time, test counts and diff statistics. They omit the edits and test logs. A timeout, skipped test, build failure, unchanged answer or out-of-scope edit cannot pass. `--timeout` limits each model call, and `--test-timeout` limits each container (default 60 seconds). The Go test binary has a 10-second timeout. Tests cover only the specified behavior. The runner does not simulate an interactive agent exploring a checkout.
 
-Run the integration tests after building the debug CLI with `AGENT_OPS_DOCKER_TEST=1 python3 tests/repo_eval.py`. The integration test creates a temporary Git repository and uses a simulated provider.
+Run the Docker integration test with `cargo test --test runner -- --ignored`. It creates a temporary Git repository and uses a simulated provider.
 
 ### Repeat trials with adapters
 
 ```sh
-python3 scripts/eval_trials.py /path/to/candidate --baseline /path/to/baseline --trials 3 --timeout 60
+agent-ops eval trials /path/to/candidate --baseline /path/to/baseline --trials 3 --timeout 60
 ```
 
-A trusted adapter executable receives one JSON object with `id` and `prompt` on stdin. It must print a single proposed action object on stdout, for example `{"tool":"finish"}`. Each invocation starts in a fresh temporary directory and inherits the environment. This does not sandbox the adapter. Use a tool-disabled model, restrict its credentials, and account for any provider costs. The script never sends project history. It reports pass counts, differences and adapter errors. A timeout, process failure or malformed response yields exit 2. Test the runner after building the debug CLI with `python3 tests/eval_trials.py`.
+A trusted adapter executable receives one JSON object with `id` and `prompt` on stdin. It must print a single proposed action object on stdout, for example `{"tool":"finish"}`. Each invocation starts in a fresh temporary directory and inherits the environment. This does not sandbox the adapter. Use a tool-disabled model, restrict its credentials, and account for any provider costs. The runner never sends project history. It reports pass counts, differences and adapter errors. A timeout, process failure or malformed response yields exit 2. Test the runner with `cargo test --test runner`.
 
 ## Data
 

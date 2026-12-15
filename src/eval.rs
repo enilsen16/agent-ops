@@ -77,6 +77,15 @@ impl Suite {
         Ok(Self(cases))
     }
 
+    /// Grade a single decision in memory, using the same rules as eval grade.
+    pub fn mismatch(&self, id: &str, action: Value) -> Result<Option<&'static str>> {
+        if !action.is_object() {
+            return Err("invalid action object".into());
+        }
+        let case = self.0.iter().find(|c| c.id == id).ok_or("unknown case ID")?;
+        Ok(case.mismatch(Some(action)))
+    }
+
     pub fn prompts(&self) -> Value {
         json!({
             "instruction":"Simulate each decision without calling tools. Return a JSON array of {\"id\":\"case-id\",\"action\":{\"tool\":\"name\",...}} with one answer per case. Include only requested arguments.",

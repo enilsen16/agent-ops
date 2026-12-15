@@ -1,3 +1,4 @@
+mod runner;
 use agent_ops::convert::Privacy;
 use agent_ops::launchd;
 use agent_ops::query::{open_reader, parse_duration_ms, run, QueryOpts};
@@ -18,6 +19,7 @@ USAGE:
   agent-ops eval cases [--suite PATH]
   agent-ops eval repo [--suite PATH --repo PATH --rev REF] [--check | --run] [--help]
   agent-ops eval experiment --provider NAME[:MODEL] --variant NAME=PATH [--run] [--help]
+  agent-ops eval trials ADAPTER [--baseline PATH] [--suite PATH] [--trials N] [--timeout S]
   agent-ops eval grade ANSWERS.json [--baseline PATH] [--suite PATH]
   agent-ops project-id               print local project key for OTLP
   agent-ops project [--root PATH] [sql flags] \"SELECT * FROM project_runs\"
@@ -130,15 +132,12 @@ fn main() {
             }
         }
         "eval" => {
-            let mode = if a.rest.is_empty() { die("eval: expected traces, generate, cases, grade, experiment or repo"); } else { a.rest.remove(0) };
+            let mode = if a.rest.is_empty() { die("eval: expected traces, generate, cases, grade, experiment, trials or repo"); } else { a.rest.remove(0) };
             let (result, passed) = match mode.as_str() {
-                "experiment" | "repo" => {
-                    let cli = std::env::current_exe().unwrap_or_else(|e| die(&e.to_string()));
-                    let status = std::process::Command::new("python3")
-                        .args(["-I", "-c", concat!(include_str!("../scripts/repo_eval.py"), "\n", include_str!("../scripts/experiment.py"))])
-                        .arg(cli).arg(&mode).args(&a.rest).status()
-                        .unwrap_or_else(|e| die(&format!("experiment requires python3: {e}")));
-                    std::process::exit(status.code().unwrap_or(2));
+                "experiment" | "repo" | "trials" => {
+                    let (report, code) = runner::run(&mode, a.rest).unwrap_or_else(|e| die(&e.to_string()));
+                    println!("{report:#}");
+                    std::process::exit(code);
                 }
                 "traces" | "generate" => {
                     let root = PathBuf::from(a.opt("--root").unwrap_or_else(|| ".".into()));
@@ -165,7 +164,7 @@ fn main() {
                         cases.grade(std::path::Path::new(answers), baseline.as_deref()).unwrap_or_else(|e| die(&e.to_string()))
                     }
                 }
-                _ => die("eval: expected traces, generate, cases, grade, experiment or repo"),
+                _ => die("eval: expected traces, generate, cases, grade, experiment, trials or repo"),
             };
             println!("{}", serde_json::to_string_pretty(&result).expect("serialize"));
             if !passed { std::process::exit(1); }
