@@ -213,6 +213,10 @@ impl Poll {
                 [],
                 |r| r.get::<_, bool>(0),
             )?;
+        let extra = Extra {
+            requests: table(&src, "orchestration_v2_projection_runtime_requests")?,
+            subagents: table(&src, "orchestration_v2_projection_subagents")?,
+        };
         let mut roots = HashMap::new();
         let mut todo = self.active.clone();
         let mut high = if reconcile { 0 } else { self.high };
@@ -264,7 +268,8 @@ impl Poll {
                 None
             };
             let capture = self.actions || (project.is_some() && project == self.action_project);
-            let Some((mut spans, active, key, stamp)) = snapshot(&read, n, cutoff, capture)? else {
+            let Some((mut spans, active, key, stamp)) = snapshot(&read, n, cutoff, capture, extra)?
+            else {
                 self.active.remove(&n);
                 continue;
             };
@@ -308,6 +313,32 @@ impl Poll {
         self.high = high;
         Ok(())
     }
+}
+
+// Older T3 databases lack these tables. Skip them rather than fail the whole run.
+#[derive(Clone, Copy)]
+struct Extra {
+    requests: bool,
+    subagents: bool,
+}
+
+fn table(src: &Connection, name: &str) -> Result<bool> {
+    Ok(src.query_row(
+        "SELECT count(*)>0 FROM sqlite_schema WHERE type='table' AND name=?",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+// Keep only short label-like text. Payload fields can hold any JSON type.
+fn text(row: &rusqlite::Row<'_>, idx: usize) -> Result<Option<String>> {
+    Ok(match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Text(b) => std::str::from_utf8(b)
+            .ok()
+            .and_then(label)
+            .map(str::to_owned),
+        _ => None,
+    })
 }
 
 fn code(status: &str) -> i32 {
@@ -539,6 +570,7 @@ fn snapshot(
     row: i64,
     cutoff: i64,
     actions: bool,
+    extra: Extra,
 ) -> Result<Option<(Vec<Span>, bool, String, String)>> {
     let mut stmt = src.prepare_cached(
         "SELECT run_id,thread_id,provider,status,ordinal,
@@ -655,7 +687,8 @@ fn snapshot(
         CASE WHEN type='command_execution' AND json_type(payload_json,'$.exitCode')='integer'
              THEN json_extract(payload_json,'$.exitCode') END,
         CASE WHEN type='command_execution' AND status IN ('failed','error')
-             THEN substr(json_extract(payload_json,'$.output'),1,64) END
+             THEN substr(json_extract(payload_json,'$.output'),1,64) END,
+        CASE WHEN type='subagent' THEN json_extract(payload_json,'$.subagentId') END
         FROM orchestration_v2_projection_turn_items WHERE run_id=?1 ORDER BY ordinal")?;
     let mut rows = stmt.query(params![run, actions])?;
     while let Some(r) = rows.next()? {
@@ -733,6 +766,28 @@ fn snapshot(
         }
         if kind == "subagent" {
             a["childThread"] = json!(r.get::<_, Option<String>>(9)?);
+            if let Some(sub) = extra.subagents.then(|| text(r, 16)).transpose()?.flatten() {
+                // The model that ran, then the one asked for. Never the prompt or result.
+                let mut stmt = src.prepare_cached(
+                    "SELECT origin,status,coalesce(
+                       nullif(json_extract(payload_json,'$.executedModel'),''),
+                       nullif(json_extract(payload_json,'$.model'),''),
+                       json_extract(payload_json,'$.modelSelection.model'))
+                     FROM orchestration_v2_projection_subagents WHERE subagent_id=?",
+                )?;
+                let mut found = stmt.query([&sub])?;
+                if let Some(s) = found.next()? {
+                    for (idx, field) in [
+                        (0, "subagentOrigin"),
+                        (1, "subagentStatus"),
+                        (2, "subagentModel"),
+                    ] {
+                        if let Some(value) = text(s, idx)? {
+                            a[field] = json!(value);
+                        }
+                    }
+                }
+            }
         }
         if kind == "user_message" {
             attrs["source"] = json!(r.get::<_, Option<String>>(10)?);
@@ -762,6 +817,46 @@ fn snapshot(
             session_id: root.session_id.clone(),
             attrs: into_map(a),
         });
+    }
+    if extra.requests {
+        // A request's span is how long the agent waited on a person. Answers and feedback stay in T3.
+        let mut stmt = src.prepare_cached(
+            "SELECT q.runtime_request_id,q.provider_turn_id,q.kind,q.status,
+             CAST(round(unixepoch(q.created_at,'subsec')*1000) AS INTEGER),
+             CAST(round(unixepoch(q.resolved_at,'subsec')*1000) AS INTEGER),
+             json_extract(q.payload_json,'$.decision')
+             FROM orchestration_v2_projection_run_attempts a
+             JOIN orchestration_v2_projection_provider_turns t ON a.attempt_id=t.run_attempt_id
+             JOIN orchestration_v2_projection_runtime_requests q ON q.provider_turn_id=t.provider_turn_id
+             WHERE a.run_id=? ORDER BY q.created_at",
+        )?;
+        let mut rows = stmt.query([&run])?;
+        while let Some(r) = rows.next()? {
+            let turn = id(&r.get::<_, String>(1)?, 16);
+            let status = text(r, 3)?.unwrap_or_default();
+            let mut a = json!({"kind": text(r, 2)?, "status": status});
+            if let Some(decision) = text(r, 6)? {
+                a["decision"] = json!(decision);
+            }
+            let from = r.get::<_, Option<i64>>(4)?.unwrap_or(start);
+            let to = r.get::<_, Option<i64>>(5)?.unwrap_or(root.end_ms);
+            spans.push(Span {
+                trace_id: root.trace_id.clone(),
+                span_id: id(&r.get::<_, String>(0)?, 16),
+                parent_span_id: if turns.contains_key(&turn) {
+                    turn
+                } else {
+                    root.span_id.clone()
+                },
+                service: "t3".into(),
+                name: "runtime_request".into(),
+                start_ms: from,
+                end_ms: to.max(from),
+                status_code: code(&status),
+                session_id: root.session_id.clone(),
+                attrs: into_map(a),
+            });
+        }
     }
     attrs["skills"] = json!(skills);
     attrs["invoked"] = json!(invoked);

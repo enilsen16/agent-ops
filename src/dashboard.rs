@@ -89,9 +89,10 @@ pub fn parse(id: &str, yaml: &str) -> Result<Dashboard, String> {
     Ok(d)
 }
 
-const BUILTIN: [(&str, &str); 2] = [
+const BUILTIN: [(&str, &str); 3] = [
     ("overview", include_str!("../dashboards/overview.yaml")),
     ("t3", include_str!("../dashboards/t3.yaml")),
+    ("t3-workflow", include_str!("../dashboards/t3-workflow.yaml")),
 ];
 
 pub fn builtin() -> Vec<Dashboard> {
