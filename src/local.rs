@@ -1103,6 +1103,70 @@ mod tests {
     }
 
     #[test]
+    fn requests_and_subagents_keep_wait_decision_and_model_only() -> Result<()> {
+        let dir = test_dir("t3-requests");
+        let path = dir.join("test.sqlite");
+        let src = Connection::open(&path)?;
+        src.execute_batch(r#"
+        CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,provider,status,ordinal,requested_at,completed_at,payload_json);
+        CREATE TABLE orchestration_v2_projection_run_attempts(attempt_id,run_id,payload_json);
+        CREATE TABLE orchestration_v2_projection_provider_turns(provider_turn_id,status,started_at,completed_at,payload_json,run_attempt_id);
+        CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id,provider_turn_id,parent_item_id,type,status,updated_at,payload_json,run_id,ordinal);
+        CREATE TABLE orchestration_v2_projection_runtime_requests(runtime_request_id,thread_id,node_id,provider_turn_id,kind,status,created_at,resolved_at,payload_json);
+        CREATE TABLE orchestration_v2_projection_subagents(subagent_id,origin,status,payload_json);
+        INSERT INTO orchestration_v2_projection_runs VALUES
+          ('run','thread','claudeAgent','completed',1,'2025-04-01T00:00:00.000Z','2025-04-01T00:10:00.000Z','{}'),
+          ('other','thread2','codex','completed',1,'2025-04-01T00:00:00.000Z','2025-04-01T00:10:00.000Z','{}');
+        INSERT INTO orchestration_v2_projection_run_attempts VALUES('attempt','run','{}'),('attempt2','other','{}');
+        INSERT INTO orchestration_v2_projection_provider_turns VALUES
+          ('turn','completed','2025-04-01T00:00:00Z','2025-04-01T00:10:00Z','{}','attempt'),
+          ('turn2','completed','2025-04-01T00:00:00Z','2025-04-01T00:10:00Z','{}','attempt2');
+        INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+          ('cmd','thread','n','turn','command','resolved','2025-04-01T00:01:00.000Z','2025-04-01T00:01:30.000Z','{"decision":"accept","feedback":"secret"}'),
+          ('ask','thread','n','turn','user_input','resolved','2025-04-01T00:02:00.000Z','2025-04-01T00:05:00.000Z','{"answers":{"q":"secret"}}'),
+          ('open','thread','n','turn','command','pending','2025-04-01T00:09:00.000Z',NULL,'{}'),
+          ('elsewhere','thread2','n','turn2','command','resolved','2025-04-01T00:01:00.000Z','2025-04-01T00:01:01.000Z','{"decision":"decline"}');
+        INSERT INTO orchestration_v2_projection_subagents VALUES
+          ('sa1','app_owned','completed','{"model":"claude-opus-5-5","executedModel":"claude-sonnet-5-5","prompt":"secret"}'),
+          ('sa2','provider_native','failed','{"model":"","modelSelection":{"model":"claude-haiku-5-5"},"result":"secret"}');
+        INSERT INTO orchestration_v2_projection_turn_items VALUES
+          ('sub1','turn',NULL,'subagent','completed','2025-04-01','{"subagentId":"sa1","prompt":"secret"}','run',1),
+          ('sub2','turn',NULL,'subagent','failed','2025-04-01','{"subagentId":"sa2"}','run',2),
+          ('sub3','turn',NULL,'subagent','completed','2025-04-01','{"subagentId":"missing"}','run',3);
+        "#)?;
+        let mut dest = Connection::open_in_memory()?;
+        dest.execute_batch(&schema_sql())?;
+        Poll::default().sync(&path, &mut dest, 1, true)?;
+        let rows = |sql: &str| -> Result<Vec<String>> {
+            let mut stmt = dest.prepare(sql)?;
+            let out = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(out)
+        };
+        // Wait is the span duration. A pending request runs to the end of its run.
+        assert_eq!(
+            rows("SELECT json_extract(r.attrs,'$.kind')||'/'||coalesce(json_extract(r.attrs,'$.decision'),'-')||'/'||(r.end_ms-r.start_ms)||'/'||t.name
+                  FROM spans r JOIN spans t ON t.span_id=r.parent_span_id
+                  WHERE r.name='runtime_request' AND r.session_id='thread' ORDER BY r.start_ms")?,
+            ["command/accept/30000/provider_turn", "user_input/-/180000/provider_turn", "command/-/60000/provider_turn"]
+        );
+        assert_eq!(
+            rows("SELECT json_extract(attrs,'$.decision') FROM spans WHERE name='runtime_request' AND session_id='thread2'")?,
+            ["decline"]
+        );
+        assert_eq!(
+            rows("SELECT coalesce(json_extract(attrs,'$.subagentModel'),'-')||'/'||coalesce(json_extract(attrs,'$.subagentOrigin'),'-')||'/'||coalesce(json_extract(attrs,'$.subagentStatus'),'-')
+                  FROM spans WHERE name='subagent' ORDER BY json_extract(attrs,'$.ordinal')")?,
+            ["claude-sonnet-5-5/app_owned/completed", "claude-haiku-5-5/provider_native/failed", "-/-/-"]
+        );
+        assert!(rows("SELECT attrs FROM spans WHERE attrs LIKE '%secret%'")?.is_empty());
+        drop(src);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn prq_consumes_whole_lines_and_ignores_replays() -> Result<()> {
         use std::io::Write;
         let dir = test_dir("prq");
