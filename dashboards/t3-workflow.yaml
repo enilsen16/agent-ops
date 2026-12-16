@@ -1,0 +1,68 @@
+# Each panel reads one partial index on spans, so a refresh touches only the rows in range.
+title: T3 workflow
+refresh_s: 60
+range: 24h
+panels:
+  - title: Waiting on questions
+    subtitle: minutes agents waited for an answer
+    type: stat
+    color: orange
+    w: 4
+    h: 1
+    sql: |
+      SELECT round(coalesce(sum(end_ms - start_ms), 0) / 60000.0, 1) AS value
+      FROM spans
+      WHERE service = 't3' AND name = 'runtime_request' AND start_ms BETWEEN :from AND :to
+        AND json_extract(attrs, '$.kind') = 'user_input'
+
+  - title: Waiting on approvals
+    subtitle: minutes agents waited for a permission decision
+    type: stat
+    color: orange
+    w: 4
+    h: 1
+    sql: |
+      SELECT round(coalesce(sum(end_ms - start_ms), 0) / 60000.0, 1) AS value
+      FROM spans
+      WHERE service = 't3' AND name = 'runtime_request' AND start_ms BETWEEN :from AND :to
+        AND json_extract(attrs, '$.kind') <> 'user_input'
+
+  - title: Approvals accepted
+    subtitle: a high rate means the prompt adds little
+    type: stat
+    unit: percent
+    color: blue
+    w: 4
+    h: 1
+    sql: |
+      SELECT round(100.0 * sum(json_extract(attrs, '$.decision') LIKE 'accept%')
+                   / nullif(count(json_extract(attrs, '$.decision')), 0), 1) AS value
+      FROM spans
+      WHERE service = 't3' AND name = 'runtime_request' AND start_ms BETWEEN :from AND :to
+        AND json_extract(attrs, '$.kind') <> 'user_input'
+
+  - title: Tool failures
+    subtitle: per-turn totals, a nonzero exit counts as a failure
+    type: table
+    w: 6
+    h: 3
+    sql: |
+      SELECT j.key AS tool,
+             sum(json_extract(j.value, '$[0]')) AS calls,
+             sum(json_extract(j.value, '$[1]')) AS failed,
+             round(100.0 * sum(json_extract(j.value, '$[1]')) / sum(json_extract(j.value, '$[0]')), 1) AS "failed %"
+      FROM spans t, json_each(t.attrs, '$.toolCounts') j
+      WHERE t.service = 't3' AND t.name = 'provider_turn' AND t.end_ms BETWEEN :from AND :to
+      GROUP BY j.key HAVING failed > 0
+      ORDER BY failed DESC, tool LIMIT 12
+
+  - title: Subagent models
+    subtitle: subagents started, all origins
+    type: bargauge
+    w: 6
+    h: 3
+    sql: |
+      SELECT coalesce(json_extract(attrs, '$.subagentModel'), 'Unknown') AS label, count(*) AS value
+      FROM spans
+      WHERE service = 't3' AND name = 'subagent' AND start_ms BETWEEN :from AND :to
+      GROUP BY label ORDER BY value DESC, label LIMIT 8

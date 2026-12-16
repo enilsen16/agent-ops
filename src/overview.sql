@@ -4,6 +4,10 @@ CREATE TABLE IF NOT EXISTS opencode_seen (
 
 CREATE INDEX IF NOT EXISTS t3_turns ON spans(end_ms)
   WHERE service='t3' AND name='provider_turn';
+CREATE INDEX IF NOT EXISTS t3_requests ON spans(start_ms)
+  WHERE service='t3' AND name='runtime_request';
+CREATE INDEX IF NOT EXISTS t3_subagents ON spans(start_ms)
+  WHERE service='t3' AND name='subagent';
 
 DROP VIEW IF EXISTS overview_tool_minute;
 DROP VIEW IF EXISTS overview_api_minute;
