@@ -766,7 +766,14 @@ fn snapshot(
         }
         if kind == "subagent" {
             a["childThread"] = json!(r.get::<_, Option<String>>(9)?);
-            if let Some(sub) = extra.subagents.then(|| text(r, 16)).transpose()?.flatten() {
+            // The id is only a lookup key and is never stored, so it skips the label filter.
+            let sub = match r.get_ref(16)? {
+                rusqlite::types::ValueRef::Text(b) if extra.subagents => {
+                    std::str::from_utf8(b).ok()
+                }
+                _ => None,
+            };
+            if let Some(sub) = sub {
                 // The model that ran, then the one asked for. Never the prompt or result.
                 let mut stmt = src.prepare_cached(
                     "SELECT origin,status,coalesce(
@@ -1220,10 +1227,10 @@ mod tests {
           ('open','thread','n','turn','command','pending','2025-04-01T00:09:00.000Z',NULL,'{}'),
           ('elsewhere','thread2','n','turn2','command','resolved','2025-04-01T00:01:00.000Z','2025-04-01T00:01:01.000Z','{"decision":"decline"}');
         INSERT INTO orchestration_v2_projection_subagents VALUES
-          ('sa1','app_owned','completed','{"model":"claude-opus-5-5","executedModel":"claude-sonnet-5-5","prompt":"secret"}'),
+          ('node:delegated-task:command%3Amcp%3Aa1','app_owned','completed','{"model":"claude-opus-5-5","executedModel":"claude-sonnet-5-5","prompt":"secret"}'),
           ('sa2','provider_native','failed','{"model":"","modelSelection":{"model":"claude-haiku-5-5"},"result":"secret"}');
         INSERT INTO orchestration_v2_projection_turn_items VALUES
-          ('sub1','turn',NULL,'subagent','completed','2025-04-01','{"subagentId":"sa1","prompt":"secret"}','run',1),
+          ('sub1','turn',NULL,'subagent','completed','2025-04-01','{"subagentId":"node:delegated-task:command%3Amcp%3Aa1","prompt":"secret"}','run',1),
           ('sub2','turn',NULL,'subagent','failed','2025-04-01','{"subagentId":"sa2"}','run',2),
           ('sub3','turn',NULL,'subagent','completed','2025-04-01','{"subagentId":"missing"}','run',3);
         "#)?;
