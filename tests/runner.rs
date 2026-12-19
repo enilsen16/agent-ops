@@ -87,11 +87,16 @@ fn paired_trials_and_provider_errors() {
     let d = dir.path();
     fs::write(d.join("a"), "PRIVATE-GUIDE").unwrap();
     fs::write(d.join("b"), "PRIVATE-SKILL").unwrap();
-    for name in ["codex", "claude"] {
+    for name in ["codex", "claude", "grok"] {
         let emit = |tool: &str| {
             let action = json!({"tool":tool});
             if name == "codex" {
                 codex(&action)
+            } else if name == "grok" {
+                format!(
+                    "echo '{}'",
+                    json!({"type":"result","subtype":"success","is_error":false,"stopReason":"end_turn","result":action.to_string(),"usage":{"input_tokens":6},"total_cost_usd":0.02})
+                )
             } else {
                 format!(
                     "echo '{}'",
@@ -101,6 +106,8 @@ fn paired_trials_and_provider_errors() {
         };
         let flags = if name == "codex" {
             "*--ephemeral*--ignore-user-config*read-only*shell_tool*plugins*multi_agent*"
+        } else if name == "grok" {
+            "*--output-format*json*--tools*--permission-mode*default*--deny*--max-turns*1*--no-memory*--no-plan*--no-subagents*--disable-web-search*--system-prompt-override*--model*grok-4.6*-p*-*"
         } else {
             "*--tools*--strict-mcp-config*--no-session-persistence*"
         };
@@ -111,6 +118,7 @@ fn paired_trials_and_provider_errors() {
                 r#"
 test -z "$( /bin/ls -A )"
 test -z "${{OTEL_RESOURCE_ATTRIBUTES-}}"
+test -z "${{GROK_EXTERNAL_OTEL-}}"
 case "$*" in {flags}) ;; *) exit 3;; esac
 case "$(/bin/cat)" in
     *PRIVATE-GUIDE*PRIVATE-SKILL*) {good};;
@@ -127,6 +135,7 @@ esac"#,
         report(
             cli(d, "experiment")
                 .env("OTEL_RESOURCE_ATTRIBUTES", "PRIVATE")
+                .env("GROK_EXTERNAL_OTEL", "1")
                 .args([
                     "--suite",
                     "suite",
@@ -143,12 +152,12 @@ esac"#,
             code,
         )
     };
-    let args = ["--provider", "claude", "--trials", "2", "--jobs", "2"];
+    let args = ["--provider", "claude", "--provider", "grok:grok-4.6", "--trials", "2", "--jobs", "2"];
     let preview = run(&args, 0);
-    assert_eq!(preview["planned_calls"], 8);
+    assert_eq!(preview["planned_calls"], 12);
     assert!(preview.get("results").is_none());
     let result = run(&[&args[..], &["--run"]].concat(), 0);
-    assert_eq!(result["results"].as_array().unwrap().len(), 8);
+    assert_eq!(result["results"].as_array().unwrap().len(), 12);
     for group in result["summary"].as_array().unwrap() {
         assert_eq!(group["paired"], 2);
         if group["variant"] == "both" {
@@ -156,6 +165,9 @@ esac"#,
         }
         if group["provider"] == "claude" {
             assert_eq!(group["reported_usage"]["cost_usd"], 0.02)
+        } else if group["provider"] == "grok:grok-4.6" {
+            assert_eq!(group["reported_usage"]["input_tokens"], 12);
+            assert_eq!(group["reported_usage"]["cost_usd"], 0.04);
         } else {
             assert_eq!(group["reported_usage"]["input_tokens"], 8)
         }

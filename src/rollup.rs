@@ -166,8 +166,14 @@ fn has_tokens(e: &Event) -> bool {
 }
 
 fn failed_attempt(e: &Event) -> bool {
-    let status = e.attrs.get("http.response.status_code").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
-    e.attrs.contains_key("error.message") || status.is_some_and(|s| s >= 400)
+    let status = e
+        .attrs
+        .get("http.response.status_code")
+        .or_else(|| e.attrs.get("status_code"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+    e.attrs.contains_key("error.message")
+        || e.attrs.contains_key("error_message")
+        || status.is_some_and(|s| s >= 400)
 }
 
 pub fn rollup(events: &[Event], points: &[MetricPoint], g: Grain) -> Rollups {

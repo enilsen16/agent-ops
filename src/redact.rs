@@ -26,6 +26,7 @@ static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
         r#"(?i)[a-z][a-z0-9+.-]*://[^\s/@'"]+@"#,
         r"(?i)\b(?:gh[pousr]_|github_pat_|glpat-|xox[baprs]-|sk-(?:proj-|ant-)?|[rs]k_(?:live|test)_|AIza|ya29\.)[a-z0-9_.-]{12,}",
+        r"\bxai-[A-Za-z0-9]{32,}\b",
         r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
         r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
         r"(?i)https://hooks\.slack\.com/services/",
@@ -108,6 +109,7 @@ mod tests {
             "Set-Cookie: sid=example",
             "AWS_SECRET_ACCESS_KEY=demo",
             "sk-proj-0123456789abcdef",
+            "xai-0123456789abcdef0123456789abcdef",
             "Bearer sample123",
         ] {
             assert_eq!(clean(s), MASK);
@@ -116,6 +118,7 @@ mod tests {
             "go test ./pkg",
             "input_tokens=123",
             "token_count: 123",
+            "xai-grok-telemetry",
             "go test ./internal/examples/ -short",
         ] {
             assert_eq!(clean(s), s);

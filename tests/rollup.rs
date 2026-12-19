@@ -165,3 +165,61 @@ fn codex_failed_attempts_and_websocket_requests_roll_up() {
     assert_eq!(a.errors, 1, "a failed attempt is an error");
     assert!((a.cost_usd - 0.25).abs() < 1e-12, "turn cost counts toward spend");
 }
+
+#[test]
+fn grok_code_events_roll_up_usage_errors_and_tools() {
+    let recs = vec![
+        record(1_000, "", vec![
+            s("event.name", "grok_code.api_request"),
+            s("session.id", "g1"),
+            s("model", "grok-4.6"),
+            i("input_tokens", 100),
+            i("output_tokens", 50),
+            i("cache_read_tokens", 400),
+            i("cost_usd_micros", 20_000),
+            i("duration_ms", 250),
+        ]),
+        record(2_000, "", vec![
+            s("event.name", "grok_code.api_request"),
+            s("session.id", "g1"),
+            s("model", "grok-4.6"),
+            i("status_code", 503),
+            i("duration_ms", 120),
+        ]),
+        record(3_000, "", vec![
+            s("event.name", "grok_code.api_error"),
+            s("session.id", "g1"),
+            s("model", "grok-4.6"),
+            s("error_category", "rate_limit"),
+        ]),
+        record(4_000, "", vec![
+            s("event.name", "grok_code.tool_result"),
+            s("session.id", "g1"),
+            s("tool_name", "run_terminal_cmd"),
+            b("success", true),
+            i("duration_ms", 45),
+        ]),
+        record(5_000, "", vec![
+            s("event.name", "grok_code.tool_result"),
+            s("session.id", "g1"),
+            s("tool_name", "run_terminal_cmd"),
+            b("success", false),
+            i("duration_ms", 30),
+        ]),
+    ];
+    let ev = logs_to_events(&logs("grok-cli", recs), 0);
+    let r = rollup(&ev, &[], Grain::Minute);
+    let k = ApiKey { bucket_ms: 0, service: "grok-cli".into(), session_id: "g1".into(), model: "grok-4.6".into() };
+    let a = r.api.get(&k).expect("grok-cli bucket");
+    assert_eq!(a.requests, 2);
+    assert_eq!(a.errors, 2, "503 api_request and api_error both count as errors");
+    assert_eq!(a.input_tokens, 100);
+    assert_eq!(a.output_tokens, 50);
+    assert_eq!(a.cache_read_tokens, 400);
+    assert!((a.cost_usd - 0.02).abs() < 1e-12);
+    assert_eq!(a.duration_ms_sum, 370.0);
+
+    let tool = r.tool.values().next().expect("tool rollup");
+    assert_eq!((tool.calls, tool.failures), (2, 1));
+    assert_eq!(tool.duration_ms_sum, 75.0);
+}

@@ -11,9 +11,9 @@ use serde_json::{Map, Value};
 /// Long prompt or tool-input attributes are cut so one event cannot bloat memory or the database.
 pub const MAX_ATTR_CHARS: usize = 4096;
 
-const KNOWN_PREFIXES: [&str; 2] = ["claude_code.", "codex."];
+const KNOWN_PREFIXES: [&str; 3] = ["claude_code.", "codex.", "grok_code."];
 
-// Claude Code names first, then Codex aliases.
+// Claude Code names first, then Codex/Grok aliases.
 const SESSION_KEYS: [&str; 2] = ["session.id", "conversation.id"];
 const MODEL_KEYS: [&str; 2] = ["model", "slug"];
 const INPUT_KEYS: [&str; 2] = ["input_tokens", "input_token_count"];
@@ -24,17 +24,21 @@ const TOOL_KEYS: [&str; 1] = ["tool_name"];
 const SUCCESS_KEYS: [&str; 1] = ["success"];
 const DURATION_KEYS: [&str; 1] = ["duration_ms"];
 const COST_KEYS: [&str; 2] = ["cost_usd", "usage.estimated_usd"];
+const COST_MICROS_KEYS: [&str; 1] = ["cost_usd_micros"];
 const DROP_KEYS: [&str; 2] = ["event.name", "service.name"];
 
 /// Who the user is. Dropped by default, because agents read this data over SQL and the results
 /// go to a remote model.
-pub const IDENTITY_KEYS: &[&str] =
-    &["user.email", "user.account_uuid", "user.account_id", "user.id", "user.name", "organization.id", "enduser.id"];
+pub const IDENTITY_KEYS: &[&str] = &[
+    "user.email", "user.account_uuid", "user.account_id", "user.id", "user.name",
+    "organization.id", "team.id", "deployment.id", "enduser.id",
+];
 
 /// What the user said or ran. Replaced by `<key>_chars` by default.
 pub const CONTENT_KEYS: &[&str] = &[
-    "prompt", "tool_parameters", "tool_input", "tool_output", "tool_result", "arguments", "api_request_body",
-    "api_response_body", "request_body", "response_body", "response", "assistant_response", "text", "content",
+    "prompt", "tool_parameters", "tool_input", "tool_output", "tool_result", "full_command", "arguments",
+    "api_request_body", "api_response_body", "request_body", "response_body", "response", "assistant_response",
+    "text", "content",
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -255,6 +259,8 @@ pub fn logs_to_events_with(req: &ExportLogsServiceRequest, now_ms: i64, pv: &Pri
                 } else {
                     now_ms
                 };
+                let cost_usd = take_f64(&mut attrs, &COST_KEYS);
+                let cost_micros = take_f64(&mut attrs, &COST_MICROS_KEYS);
                 let mut e = Event {
                     ts_ms,
                     service: service.clone(),
@@ -268,7 +274,7 @@ pub fn logs_to_events_with(req: &ExportLogsServiceRequest, now_ms: i64, pv: &Pri
                     output_tokens: take_i64(&mut attrs, &OUTPUT_KEYS),
                     cache_read_tokens: take_i64(&mut attrs, &CACHE_READ_KEYS),
                     cache_creation_tokens: take_i64(&mut attrs, &CACHE_CREATE_KEYS),
-                    cost_usd: take_f64(&mut attrs, &COST_KEYS),
+                    cost_usd: cost_usd.or_else(|| cost_micros.map(|m| m / 1_000_000.0)),
                     attrs: Map::new(),
                 };
                 if input_includes_cached {

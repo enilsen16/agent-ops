@@ -6,7 +6,14 @@ use agent_ops::launchd::{plist, LABEL};
 use opentelemetry_proto::tonic::metrics::v1::AggregationTemporality;
 
 fn identity_attrs() -> Vec<opentelemetry_proto::tonic::common::v1::KeyValue> {
-    vec![s("user.email", "someone@example.com"), s("user.account_uuid", "acct-1"), s("organization.id", "org-1"), s("user.id", "dev-1")]
+    vec![
+        s("user.email", "someone@example.com"),
+        s("user.account_uuid", "acct-1"),
+        s("organization.id", "org-1"),
+        s("team.id", "team-1"),
+        s("deployment.id", "dep-1"),
+        s("user.id", "dev-1"),
+    ]
 }
 
 #[test]
@@ -28,12 +35,15 @@ fn prompt_and_tool_content_become_lengths() {
         s("event.name", "user_prompt"),
         s("prompt", "fix the flaky test in billing"),
         s("tool_parameters", "{\"command\":\"rm -rf build\"}"),
+        s("full_command", "cargo test --all"),
     ]);
     let e = &logs_to_events(&logs("claude-code", vec![rec]), 0)[0];
     assert!(!e.attrs.contains_key("prompt"));
     assert!(!e.attrs.contains_key("tool_parameters"));
+    assert!(!e.attrs.contains_key("full_command"));
     assert_eq!(e.attrs.get("prompt_chars").and_then(|v| v.as_i64()), Some(29));
     assert_eq!(e.attrs.get("tool_parameters_chars").and_then(|v| v.as_i64()), Some(26));
+    assert_eq!(e.attrs.get("full_command_chars").and_then(|v| v.as_i64()), Some(16));
 }
 
 #[test]
