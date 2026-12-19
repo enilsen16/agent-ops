@@ -143,11 +143,12 @@ fn label(s: &str) -> Option<&str> {
 }
 
 fn skill<'a>(tool: &str, input: &'a Value) -> Option<(&'a str, &'static str)> {
-    if tool == "Skill" {
-        return Some((label(input.get("skill")?.as_str()?)?, "invocation"));
+    if matches!(tool, "Skill" | "skill") {
+        let name = input.get("skill").or_else(|| input.get("name"))?.as_str()?;
+        return Some((label(name)?, "invocation"));
     }
     let path = match tool {
-        "Read" | "read_file" => input
+        "Read" | "read_file" | "hashline_read" => input
             .get("path")
             .or_else(|| input.get("file_path"))?
             .as_str()?,
@@ -643,13 +644,15 @@ fn snapshot(
                 }
             }
         }
-        // Complete turn totals (e.g. Cursor and multi-step Claude/Codex turns) live in turnTokenUsage.
+        // Complete turn totals (e.g. Grok/Cursor and multi-step Claude/Codex turns) live in turnTokenUsage.
         if let Some(raw) = r.get::<_, Option<String>>(6)? {
             let usage: Value = serde_json::from_str(&raw)?;
             for (src_k, dst_k) in [
                 ("inputTokens", "inputTokens"),
                 ("outputTokens", "outputTokens"),
+                ("cacheReadTokens", "cachedInputTokens"),
                 ("cachedInputTokens", "cachedInputTokens"),
+                ("cacheWriteTokens", "cacheCreationTokens"),
                 ("cacheCreationTokens", "cacheCreationTokens"),
                 ("reasoningTokens", "reasoningOutputTokens"),
             ] {
@@ -1033,6 +1036,14 @@ mod tests {
             Some(("review", "file_read"))
         );
         assert_eq!(
+            skill("hashline_read", &json!({"path":"/private/grok-review/SKILL.md"})),
+            Some(("grok-review", "file_read"))
+        );
+        assert_eq!(
+            skill("skill", &json!({"name":"grok:review"})),
+            Some(("grok:review", "invocation"))
+        );
+        assert_eq!(
             skill(
                 "command_execution",
                 &json!("/bin/zsh -lc 'cat ~/.agents/skills/review/SKILL.md'")
@@ -1100,14 +1111,29 @@ mod tests {
         INSERT INTO orchestration_v2_projection_run_attempts VALUES('cattempt','crun','{"nativeThreadId":"agent-1"}');
         INSERT INTO orchestration_v2_projection_provider_turns VALUES('cturn','completed','2025-04-01T00:01:00Z','2025-04-01T00:01:05Z',
             '{"tokenUsage":{"usedTokens":500},"turnTokenUsage":{"inputTokens":100,"cachedInputTokens":60,"cacheCreationTokens":10,"outputTokens":25,"reasoningTokens":7}}','cattempt');
+        INSERT INTO orchestration_v2_projection_runs VALUES('grun','gthread','grokBuild','completed',1,'2025-04-01T00:02:00.000Z','2025-04-01T00:02:05.000Z','{"modelSelection":{"model":"grok-4.6"}}');
+        INSERT INTO orchestration_v2_projection_run_attempts VALUES('gattempt','grun','{"nativeThreadId":"grok-1"}');
+        INSERT INTO orchestration_v2_projection_provider_turns VALUES('gturn','completed','2025-04-01T00:02:00Z','2025-04-01T00:02:05Z',
+            '{"turnTokenUsage":{"inputTokens":100,"cacheReadTokens":50,"cacheWriteTokens":10,"outputTokens":20,"reasoningTokens":5}}','gattempt');
         "#)?;
         Poll::default().sync(&path, &mut dest, 1, true)?;
         assert_eq!(count(&dest, "SELECT sum(input_tokens) FROM overview_api_minute WHERE service='cursor' AND model='gemini-4-neon'")?, 30);
         assert_eq!(count(&dest, "SELECT sum(cache_read_tokens) FROM overview_api_minute WHERE service='cursor'")?, 60);
         assert_eq!(count(&dest, "SELECT sum(cache_creation_tokens) FROM overview_api_minute WHERE service='cursor'")?, 10);
         assert_eq!(count(&dest, "SELECT sum(output_tokens) FROM overview_api_minute WHERE service='cursor'")?, 25);
-        src.execute_batch("DELETE FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id='cturn'; DELETE FROM orchestration_v2_projection_run_attempts WHERE attempt_id='cattempt'; DELETE FROM orchestration_v2_projection_runs WHERE run_id='crun';")?;
-        dest.execute("DELETE FROM spans WHERE session_id='cthread'", [])?;
+        assert_eq!(count(&dest, "SELECT sum(input_tokens) FROM overview_api_minute WHERE service='grok' AND model='grok-4.6'")?, 40);
+        assert_eq!(count(&dest, "SELECT sum(cache_read_tokens) FROM overview_api_minute WHERE service='grok'")?, 50);
+        assert_eq!(count(&dest, "SELECT sum(cache_creation_tokens) FROM overview_api_minute WHERE service='grok'")?, 10);
+        assert_eq!(count(&dest, "SELECT sum(output_tokens) FROM overview_api_minute WHERE service='grok'")?, 20);
+        // Direct grok-cli telemetry normalizes to service='grok' in overview views.
+        dest.execute(
+            "INSERT INTO api_minute VALUES(1743465720000,'grok-cli','grok-2','grok-4.6',1,0,15,9,30,0,0.01,100.0)",
+            [],
+        )?;
+        assert_eq!(count(&dest, "SELECT sum(output_tokens) FROM overview_api_minute WHERE service='grok'")?, 29);
+        dest.execute("DELETE FROM api_minute WHERE service='grok-cli'", [])?;
+        src.execute_batch("DELETE FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id IN ('cturn','gturn'); DELETE FROM orchestration_v2_projection_run_attempts WHERE attempt_id IN ('cattempt','gattempt'); DELETE FROM orchestration_v2_projection_runs WHERE run_id IN ('crun','grun');")?;
+        dest.execute("DELETE FROM spans WHERE session_id IN ('cthread','gthread')", [])?;
         assert_eq!(count(&dest, "SELECT sum(calls) FROM overview_tool_minute")?, 3);
         assert_eq!(count(&dest, "SELECT sum(failures) FROM overview_tool_minute")?, 1);
         assert_eq!(count(&dest, "SELECT count(*) FROM spans WHERE json_extract(attrs,'$.exitSource')='claude_header' AND json_extract(attrs,'$.exitCode')=127")?,1);

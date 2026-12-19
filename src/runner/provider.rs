@@ -61,6 +61,24 @@ fn extract(name: &str, out: &[u8]) -> Option<(String, Value, Value)> {
             v["total_cost_usd"].clone(),
         ));
     }
+    if name == "grok" {
+        let v: Value = serde_json::from_slice(out).ok()?;
+        if v["type"] == "error"
+            || v["is_error"] == true
+            || v["subtype"] == "error"
+            || v["stopReason"]
+                .as_str()
+                .is_some_and(|s| s != "end_turn")
+        {
+            return None;
+        }
+        let text = v["result"].as_str().or_else(|| v["text"].as_str())?;
+        return Some((
+            text.into(),
+            v["usage"].clone(),
+            v["total_cost_usd"].clone(),
+        ));
+    }
     let (mut text, mut usage) = (None, None);
     for line in std::str::from_utf8(out)
         .ok()?
@@ -165,6 +183,26 @@ pub fn call(
             "-c",
             "project_doc_max_bytes=0",
         ]);
+    } else if name == "grok" {
+        cmd.args([
+            "--output-format",
+            "json",
+            "--tools",
+            "",
+            "--permission-mode",
+            "default",
+            "--deny",
+            "Bash,Edit,Write,Read,Grep,WebFetch,MCPTool",
+            "--max-turns",
+            "1",
+            "--no-memory",
+            "--no-plan",
+            "--no-subagents",
+            "--disable-web-search",
+            "--system-prompt-override",
+            instruction,
+        ]);
+        cmd.env("GROK_DISABLE_AUTOUPDATER", "1");
     } else {
         cmd.args([
             "--print",
@@ -185,13 +223,17 @@ pub fn call(
     }
     if name == "codex" {
         cmd.arg("-");
+    } else if name == "grok" {
+        cmd.args(["-p", "-"]);
     }
     let cwd = tempdir()?;
     cmd.current_dir(cwd.path());
     for (k, _) in env::vars_os() {
-        if k.to_string_lossy().starts_with("OTEL_")
-            || k.to_string_lossy()
-                .starts_with("CLAUDE_CODE_ENABLE_TELEMETRY")
+        let key = k.to_string_lossy();
+        if key.starts_with("OTEL_")
+            || key.starts_with("CLAUDE_CODE_ENABLE_TELEMETRY")
+            || key == "GROK_EXTERNAL_OTEL"
+            || key.starts_with("GROK_OTEL_")
         {
             cmd.env_remove(k);
         }
@@ -271,5 +313,44 @@ mod tests {
 {"type":"item.completed","item":{"type":"agent_message","text":"{\"tool\":\"finish\"}"}}
 {"type":"turn.completed"}"#;
         assert!(decode("codex", out, Mode::Decision).error.is_some());
+    }
+    #[test]
+    fn grok_json_decodes_usage_and_rejects_errors_or_truncated_turns() {
+        let action = json!({"tool":"finish"});
+        let ok = serde_json::to_vec(&json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "stopReason": "end_turn",
+            "result": action.to_string(),
+            "usage": {"input_tokens": 12, "output_tokens": 5, "cache_read_input_tokens": 40},
+            "total_cost_usd": 0.015
+        }))
+        .unwrap();
+        let reply = decode("grok", &ok, Mode::Decision);
+        assert!(reply.error.is_none());
+        assert_eq!(reply.action, action);
+        assert_eq!(reply.format, Some("strict"));
+        assert_eq!(reply.usage["input_tokens"], 12);
+        assert_eq!(reply.usage["cache_read_input_tokens"], 40);
+        assert_eq!(reply.usage["cost_usd"], 0.015);
+
+        let text_only = serde_json::to_vec(&json!({
+            "text": action.to_string(),
+            "stopReason": "end_turn",
+            "usage": {"input_tokens": 3}
+        }))
+        .unwrap();
+        assert!(decode("grok", &text_only, Mode::Decision).error.is_none());
+
+        for bad in [
+            json!({"type":"error","message":"failed"}),
+            json!({"type":"result","subtype":"error","is_error":true,"result":action.to_string()}),
+            json!({"type":"result","subtype":"success","is_error":false,"stopReason":"refusal","result":action.to_string()}),
+            json!({"type":"result","subtype":"success","is_error":false,"stopReason":"max_tokens","result":action.to_string()}),
+        ] {
+            let bytes = serde_json::to_vec(&bad).unwrap();
+            assert!(decode("grok", &bytes, Mode::Decision).error.is_some());
+        }
     }
 }

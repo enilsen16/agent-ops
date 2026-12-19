@@ -103,8 +103,52 @@ fn codex_input_never_goes_negative() {
 fn normalize_strips_only_known_prefixes() {
     assert_eq!(normalize_event_name("claude_code.api_request"), "api_request");
     assert_eq!(normalize_event_name("codex.tool_result"), "tool_result");
+    assert_eq!(normalize_event_name("grok_code.api_request"), "api_request");
+    assert_eq!(normalize_event_name("grok_code.tool_result"), "tool_result");
     assert_eq!(normalize_event_name("hook.execution"), "hook.execution");
     assert_eq!(normalize_event_name(""), "unknown");
+}
+
+#[test]
+fn grok_code_events_map_to_typed_columns_and_micros_cost() {
+    let req = record(5_000, "", vec![
+        s("event.name", "grok_code.api_request"),
+        s("session.id", "g-1"),
+        s("model", "grok-4.6"),
+        i("input_tokens", 300),
+        i("output_tokens", 40),
+        i("cache_read_tokens", 200),
+        i("cache_creation_tokens", 15),
+        i("cost_usd_micros", 12_500),
+        i("duration_ms", 420),
+    ]);
+    let tool = record(6_000, "", vec![
+        s("event.name", "grok_code.tool_result"),
+        s("session.id", "g-1"),
+        s("tool_name", "run_terminal_cmd"),
+        b("success", false),
+        i("duration_ms", 85),
+    ]);
+    let ev = logs_to_events(&logs("grok-cli", vec![req, tool]), 0);
+    assert_eq!(ev.len(), 2);
+    let e = &ev[0];
+    assert_eq!(e.service, "grok-cli");
+    assert_eq!(e.event_name, "api_request");
+    assert_eq!(e.session_id.as_deref(), Some("g-1"));
+    assert_eq!(e.model.as_deref(), Some("grok-4.6"));
+    assert_eq!(e.input_tokens, Some(300), "Grok input_tokens is already uncached");
+    assert_eq!(e.output_tokens, Some(40));
+    assert_eq!(e.cache_read_tokens, Some(200));
+    assert_eq!(e.cache_creation_tokens, Some(15));
+    assert!((e.cost_usd.unwrap() - 0.0125).abs() < 1e-12);
+    assert_eq!(e.duration_ms, Some(420.0));
+    assert!(!e.attrs.contains_key("cost_usd_micros"));
+
+    let t = &ev[1];
+    assert_eq!(t.event_name, "tool_result");
+    assert_eq!(t.tool_name.as_deref(), Some("run_terminal_cmd"));
+    assert_eq!(t.success, Some(false));
+    assert_eq!(t.duration_ms, Some(85.0));
 }
 
 #[test]

@@ -22,6 +22,11 @@ SELECT (end_ms / 60000) * 60000 AS bucket_ms, start_ms, end_ms, attrs,
          WHEN 'claudeAgent' THEN 'claude-code'
          WHEN 'codex' THEN 'codex'
          WHEN 'cursor' THEN 'cursor'
+         WHEN 'grok' THEN 'grok'
+         WHEN 'grokBuild' THEN 'grok'
+         WHEN 'grokCode' THEN 'grok'
+         WHEN 'grokAgent' THEN 'grok'
+         WHEN 'grok-cli' THEN 'grok'
          WHEN 'opencode' THEN 'opencode'
          ELSE coalesce(json_extract(attrs,'$.provider'), 't3')
        END AS agent
@@ -29,7 +34,12 @@ FROM spans WHERE service='t3' AND name='provider_turn';
 
 CREATE VIEW overview_api_minute AS
 SELECT bucket_ms,
-       CASE service WHEN 'codex-app-server' THEN 'codex' ELSE service END AS service,
+       CASE service
+         WHEN 'codex-app-server' THEN 'codex'
+         WHEN 'codex_cli_rs' THEN 'codex'
+         WHEN 'grok-cli' THEN 'grok'
+         ELSE service
+       END AS service,
        session_id, model, requests, errors,
        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
        cost_usd, duration_ms_sum
@@ -53,7 +63,12 @@ AND NOT EXISTS (
 
 CREATE VIEW overview_tool_minute AS
 SELECT bucket_ms,
-       CASE service WHEN 'codex-app-server' THEN 'codex' ELSE service END AS service,
+       CASE service
+         WHEN 'codex-app-server' THEN 'codex'
+         WHEN 'codex_cli_rs' THEN 'codex'
+         WHEN 'grok-cli' THEN 'grok'
+         ELSE service
+       END AS service,
        session_id, tool_name, calls, failures, duration_ms_sum
 FROM tool_minute
 UNION ALL

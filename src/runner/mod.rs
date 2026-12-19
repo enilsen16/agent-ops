@@ -37,7 +37,7 @@ enum Runner {
 
 #[derive(Args)]
 struct Options {
-    /// codex or claude, optionally followed by :MODEL
+    /// codex, claude or grok, optionally followed by :MODEL
     #[arg(long)]
     provider: Vec<String>,
     /// LABEL=PATH or LABEL=- for no guidance. Repeat a label to append files.
@@ -230,13 +230,13 @@ fn experiment(opts: Options, repo: Option<RepoOptions>) -> Result<(Value, i32)> 
         !opts.provider.is_empty() || repo.is_some() && !opts.run,
         "expected --provider"
     );
-    let provider = RegexBuilder::new(r"^(codex|claude)(:[A-Za-z0-9._/-]+)?$").unicode(false).build()?;
+    let provider = RegexBuilder::new(r"^(codex|claude|grok)(:[A-Za-z0-9._/-]+)?$").unicode(false).build()?;
     let mut seen = BTreeSet::new();
     ensure!(
         opts.provider
             .iter()
             .all(|p| provider.is_match(p) && seen.insert(p)),
-        "expected distinct codex or claude providers with optional :MODEL"
+        "expected distinct codex, claude or grok providers with optional :MODEL"
     );
     let variants = variants(&opts.variant)?;
     let mut plan = Experiment {

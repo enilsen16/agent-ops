@@ -251,10 +251,11 @@ panels:
     sql: |
       SELECT nullif(sum(value), 0) AS value
       FROM metric_minute
-      WHERE name = 'claude_code.lines_of_code.count' AND kind = 'added'
+      WHERE name IN ('claude_code.lines_of_code.count', 'grok_code.lines_of_code.count')
+        AND kind = 'added'
         AND bucket_ms BETWEEN :from AND :to
         AND coalesce(:filter_model, '') IN ('', model)
-        AND coalesce(:filter_agent, '') IN ('', service)
+        AND coalesce(:filter_agent, '') IN ('', CASE service WHEN 'codex-app-server' THEN 'codex' WHEN 'codex_cli_rs' THEN 'codex' WHEN 'grok-cli' THEN 'grok' ELSE service END)
 
   - title: Lines -
     type: stat
@@ -264,10 +265,11 @@ panels:
     sql: |
       SELECT nullif(sum(value), 0) AS value
       FROM metric_minute
-      WHERE name = 'claude_code.lines_of_code.count' AND kind = 'removed'
+      WHERE name IN ('claude_code.lines_of_code.count', 'grok_code.lines_of_code.count')
+        AND kind = 'removed'
         AND bucket_ms BETWEEN :from AND :to
         AND coalesce(:filter_model, '') IN ('', model)
-        AND coalesce(:filter_agent, '') IN ('', service)
+        AND coalesce(:filter_agent, '') IN ('', CASE service WHEN 'codex-app-server' THEN 'codex' WHEN 'codex_cli_rs' THEN 'codex' WHEN 'grok-cli' THEN 'grok' ELSE service END)
 
   - title: Commits
     type: stat
@@ -277,9 +279,9 @@ panels:
     sql: |
       SELECT nullif(sum(value), 0) AS value
       FROM metric_minute
-      WHERE name = 'claude_code.commit.count'
+      WHERE name IN ('claude_code.commit.count', 'grok_code.commit.count')
         AND bucket_ms BETWEEN :from AND :to
-        AND coalesce(:filter_agent, '') IN ('', service)
+        AND coalesce(:filter_agent, '') IN ('', CASE service WHEN 'codex-app-server' THEN 'codex' WHEN 'codex_cli_rs' THEN 'codex' WHEN 'grok-cli' THEN 'grok' ELSE service END)
 
   - title: PRs
     type: stat
@@ -289,9 +291,9 @@ panels:
     sql: |
       SELECT nullif(sum(value), 0) AS value
       FROM metric_minute
-      WHERE name = 'claude_code.pull_request.count'
+      WHERE name IN ('claude_code.pull_request.count', 'grok_code.pull_request.count')
         AND bucket_ms BETWEEN :from AND :to
-        AND coalesce(:filter_agent, '') IN ('', service)
+        AND coalesce(:filter_agent, '') IN ('', CASE service WHEN 'codex-app-server' THEN 'codex' WHEN 'codex_cli_rs' THEN 'codex' WHEN 'grok-cli' THEN 'grok' ELSE service END)
 
   - title: Edit accept
     type: stat

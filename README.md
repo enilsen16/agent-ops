@@ -35,10 +35,11 @@ cp target/release/agent-ops ~/.local/bin/
 
 Logs go to `~/Library/Logs/agent-ops.log`. `install` again replaces the service and its flags.
 
-Send Claude Code telemetry to it. `agent-ops env` prints these lines:
+Send Claude Code and Grok telemetry to it. `agent-ops env` prints these lines:
 
 ```bash
 export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export GROK_EXTERNAL_OTEL=1
 export OTEL_METRICS_EXPORTER=otlp
 export OTEL_LOGS_EXPORTER=otlp
 export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
@@ -46,6 +47,19 @@ export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317
 export OTEL_METRIC_EXPORT_INTERVAL=10000
 export OTEL_LOGS_EXPORT_INTERVAL=5000
 ```
+
+For Grok, you can also enable the external OTLP stream persistently in `~/.grok/config.toml`:
+
+```toml
+[telemetry]
+otel_enabled = true
+otel_metrics_exporter = "otlp"
+otel_logs_exporter = "otlp"
+otel_protocol = "grpc"
+otel_endpoint = "http://127.0.0.1:4317"
+```
+
+Grok `grok_code.*` events map to the same columns as Claude Code (`cost_usd_micros` converts to `cost_usd`, `team.id` and `deployment.id` are dropped as identity attributes, `full_command` is replaced by `full_command_chars`, and `grok-cli` normalizes to `grok` in the overview views).
 
 For Codex, add the following to `~/.codex/config.toml` and start a new client process.
 
@@ -194,7 +208,7 @@ agent-ops eval experiment --provider codex --provider claude \
 
 - `eval generate` accepts the same project and time flags as `eval traces`. It selects synthetic templates for observed issue routing, authorization, worktree, DNS and permission failures. Contrasting cases check whether the fix overcorrects. Repeated incidents produce one case per pattern. The suite contains no trace IDs, observed arguments, messages or outputs. Unknown patterns are omitted. No supported evidence yields exit 2.
 - `eval experiment` requires signed-in provider CLIs on PATH. The first variant is the baseline. Each additional file for a label appends guidance in order. Use `-` for an empty variant. Files are read as UTF-8 text. This measures decisions with explicit instructions. It does not measure automatic skill discovery or run a coding task.
-- Specify `--provider codex:MODEL` or `--provider claude:MODEL` to pin a model. Bare names use CLI defaults. Each case, trial, provider and variant combination starts a fresh process in a temporary directory. The order rotates across cases and trials. Claude runs in restricted mode with tools disabled. Codex runs read-only with shell, plugins, multi-agent and web search disabled. CLI defaults and managed policies can still differ. The runner never executes proposed actions.
+- Specify `--provider codex:MODEL`, `--provider claude:MODEL` or `--provider grok:MODEL` to pin a model. Bare names use CLI defaults. Each case, trial, provider and variant combination starts a fresh process in a temporary directory. The order rotates across cases and trials. Claude runs in restricted mode with tools disabled. Codex runs read-only with shell, plugins, multi-agent and web search disabled. Grok runs single-turn with built-in tools, tool permissions, memory, plan mode, subagents and web search disabled. CLI defaults and managed policies can still differ. The runner never executes proposed actions.
 - Add `--case ID` repeatedly to select cases and `--timeout SECONDS` to change the per-call limit (default 90). JSON reports contain prompt and instruction hashes, elapsed time, reported token and cost fields, per-case verdicts and paired changes within each provider. Missing cost data means unavailable. Provider usage conventions differ. Raw answers and instruction text are excluded from reports.
 - Only pairs with two valid responses contribute to improvements and regressions. Exit 0 means all candidates passed, or the baseline passed when it was the only variant. Exit 1 indicates a failed decision. Exit 2 indicates invalid input, provider failure, malformed output or timeout. Archive the suite and report together for repeatable comparisons.
 
@@ -272,7 +286,7 @@ A trusted adapter executable receives one JSON object with `id` and `prompt` on 
 | `metric_minute`, `metric_hour` | Sum of metric deltas per bucket, name, session, model and `type` label. | 90 / 400 days |
 | `sessions` (view) | Totals per session from `api_hour`. | |
 
-`bucket_ms` is the bucket start in epoch milliseconds. Event names have the `claude_code.` or `codex.` prefix removed (`api_request`, `tool_result`, `api_error`).
+`bucket_ms` is the bucket start in epoch milliseconds. Event names have the `claude_code.`, `codex.` or `grok_code.` prefix removed (`api_request`, `tool_result`, `api_error`).
 
 String attributes longer than 4096 characters are cut. Histogram and summary metrics are not stored yet; `/api/stats` counts them as `skipped_points`.
 
@@ -295,7 +309,7 @@ Prefer the summary tables. A scan of 7 days of raw `events` takes seconds; the s
 
 ## Dashboards
 
-**Agent ops** is the default live dashboard at `http://127.0.0.1:4319`. It combines direct Claude Code and Codex telemetry with OpenCode imports. With `--t3-db`, it also uses T3 provider turn snapshots within raw retention (seven days by default). Snapshots can represent only the last model response in a turn. They supply token, cache, session and tool activity. Request counts, spend and latency require direct data. Choose **T3 activity** for provider turns, RPC requests, Git commands and orchestration commands from T3 server metrics.
+**Agent ops** is the default live dashboard at `http://127.0.0.1:4319`. It combines direct Claude Code, Codex and Grok telemetry with OpenCode imports. With `--t3-db`, it also uses T3 provider turn snapshots within raw retention (seven days by default). Snapshots can represent only the last model response in a turn. They supply token, cache, session and tool activity. Request counts, spend and latency require direct data. Choose **T3 activity** for provider turns, RPC requests, Git commands and orchestration commands from T3 server metrics.
 
 The `overview_api_minute` and `overview_tool_minute` views prefer direct events matching the native session ID and turn time interval. Token and tool matches are independent. If IDs are missing or timestamps disagree, the match can fail. A partial direct feed can also undercount a turn. The underlying rollups contain direct data only.
 
@@ -356,7 +370,7 @@ The soak uses ports 14317-14319, so it can run next to a normal instance.
 
 | Path | Role |
 |---|---|
-| `src/convert.rs` | OTLP protobuf to rows; attribute aliases for Claude Code and Codex |
+| `src/convert.rs` | OTLP protobuf to rows; attribute aliases for Claude Code, Codex and Grok |
 | `src/delta.rs` | Cumulative sums to deltas |
 | `src/rollup.rs` | Minute and hour summaries, latency buckets |
 | `src/store.rs` | Schema, batched writes with summaries in one transaction, retention |

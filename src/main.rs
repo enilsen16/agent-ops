@@ -26,7 +26,7 @@ USAGE:
   agent-ops sql    [--db PATH] [--since 6h] [--max-rows N] [--timeout-s N] \"SELECT ...\"
   agent-ops schema [--db PATH]
   agent-ops prune  [--db PATH] [--raw-days N] [--minute-days N] [--hour-days N]
-  agent-ops env    [--grpc ADDR]     print the OTEL_* exports for Claude Code
+  agent-ops env    [--grpc ADDR]     print the OTEL_* exports for Claude Code and Grok
 
 Defaults: --db $AGENT_OPS_DB or ~/.local/share/agent-ops/agent-ops.db,
           --grpc 127.0.0.1:4317, --http 127.0.0.1:4318, --ui 127.0.0.1:4319,
@@ -245,7 +245,8 @@ fn main() {
         "env" => {
             let g = addr(&mut a, "--grpc", "127.0.0.1:4317");
             println!(
-                "export CLAUDE_CODE_ENABLE_TELEMETRY=1\nexport OTEL_METRICS_EXPORTER=otlp\nexport OTEL_LOGS_EXPORTER=otlp\n\
+                "export CLAUDE_CODE_ENABLE_TELEMETRY=1\nexport GROK_EXTERNAL_OTEL=1\n\
+                 export OTEL_METRICS_EXPORTER=otlp\nexport OTEL_LOGS_EXPORTER=otlp\n\
                  export OTEL_EXPORTER_OTLP_PROTOCOL=grpc\nexport OTEL_EXPORTER_OTLP_ENDPOINT=http://{g}\n\
                  export OTEL_METRIC_EXPORT_INTERVAL=10000\nexport OTEL_LOGS_EXPORT_INTERVAL=5000"
             );
