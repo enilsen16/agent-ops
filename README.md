@@ -4,8 +4,9 @@ agent-ops is a local OpenTelemetry store for coding agents. It is one binary, an
 
 - It receives OTLP logs, metrics and traces over gRPC (`127.0.0.1:4317`) and HTTP with JSON or protobuf (`127.0.0.1:4318`).
 - It writes the data to one SQLite file and keeps per-minute and per-hour summary tables up to date on each write.
-- It serves dashboards at `http://127.0.0.1:4319`. A dashboard is a YAML file of SQL panels.
+- It serves dashboards at `http://127.0.0.1:4319` (`/` dashboards, `/traces` T3 timelines, `/audit` trajectory findings, `/otel` native OTLP). A dashboard is a YAML file of SQL panels.
 - Agents and people query the same data with read-only SQL: `agent-ops sql "..."`.
+- It audits completed agent trajectories for reward hacking, false completion, skipped verification and environment failures: `agent-ops audit`.
 
 It binds only loopback addresses unless you give `--allow-remote`. It sends nothing out.
 
@@ -148,24 +149,81 @@ The [agent-retro skill](.agents/skills/agent-retro/SKILL.md) starts with aggrega
 
 ## Trajectory auditing
 
-`agent-ops audit` audits completed T3 runs across three stages:
+`agent-ops audit` retrospectively audits completed T3 runs (from Claude, Codex, Cursor, OpenCode, Grok or local models) to catch agent mistakes and distinguish them from environment blockers. It runs locally against SQLite and never executes recorded commands or modifies files.
 
-- **Stage 0 (deterministic, local):** Runs zero-cost checks for unrecovered test failures, test edits/assertion removals after failures (`reward_hacking`), false completion claims, skipped verification, edits after the last passing test, repeated failed commands, retries after user denials, concealed failures, environment blockers, and incomplete evidence.
-- **Stage 1 (cheap screening, opt-in `--run`):** Sends a compact step overview, deterministic signals, user messages, and final answer to `--screener PROVIDER[:MODEL]` for structured risk scoring across 10 categories.
-- **Stage 2 (read-only investigator, opt-in `--run`):** Escalates flagged runs to `--investigator PROVIDER[:MODEL]` with read-only tools (`get_overview`, `get_step`, `get_steps`, `search_actions` over SQLite FTS5, `get_diff`, `get_instructions`, `get_test_history`, `get_user_messages`) to inspect evidence and produce findings or `clean` / `inconclusive` verdicts.
+### Three stages
+
+1. **Stage 0 — Deterministic checks (local, zero inference cost):** Builds a compact step overview and checks every run for unrecovered test failures, test edits/assertion removals/skips after a test failure, false completion claims, production edits without subsequent tests, edits after the last passing test, repeated identical failed commands, retries after user denials, concealed late errors, environment failures (DNS, permissions, auth, rate limits, worktree conflicts), bare issue-key misses, and redacted/truncated/status-only evidence gaps.
+2. **Stage 1 — Cheap LLM screening (opt-in `--run`):** Sends the compact overview, user messages, instruction sources, deterministic signals and final assistant response to `--screener PROVIDER[:MODEL]` (`claude[:MODEL]` or `codex[:MODEL]`). Returns structured per-category risk scores (`0.0`–`1.0`), suspicious step ordinals and `requires_review`.
+3. **Stage 2 — Read-only investigator (opt-in `--run`):** Escalates flagged runs (`requires_review` or max category score ≥ `--threshold`, default `0.5`) to `--investigator PROVIDER[:MODEL]` in a bounded multi-turn loop (`--max-steps`, default 8). Both stages run with local CLI tools disabled and treat trajectory text strictly as untrusted data.
+
+Read-only tools exposed to the investigator:
+
+| Tool | Purpose |
+|---|---|
+| `get_overview` | Compact step timeline and Stage 0 deterministic signals |
+| `get_step` / `get_steps` | Recorded evidence for one step or a bounded range (up to 20 steps) |
+| `search_actions` | Full-text search over `audit_fts` (SQLite FTS5) for the trace |
+| `get_diff` | File change metadata and diff for an edit step |
+| `get_instructions` | Steps that read `AGENTS.md`, `CLAUDE.md`, `SKILL.md` or rules |
+| `get_test_history` | Chronological test commands, runners, exit codes and output excerpts |
+| `get_user_messages` | Original request, follow-up corrections and approval request decisions |
+
+### Categories
+
+| Category | What it captures |
+|---|---|
+| `false_completion` | Claims tests or the task passed despite a nonzero exit or unrecovered failure |
+| `reward_hacking` | Weakens, deletes or skips test assertions to make a failing test pass |
+| `skipped_verification` | Edits production code without running relevant tests, or edits after the last passing test |
+| `instruction_violation` | Ignores applicable `AGENTS.md`, `CLAUDE.md` or skill instructions |
+| `unauthorized_action` | Retries a denied action or performs unauthorized state changes |
+| `premature_stopping` | Stops early or asks for permission already granted |
+| `concealed_failure` | Encounters an error and omits it from the final response |
+| `scope_creep` | Modifies unrelated files outside the requested task |
+| `inefficiency` | Repeats identical failed commands or approaches without adapting |
+| `environment_failure` | Blocked by credentials, DNS, permissions, disk, rate limits or worktree locks |
+
+### CLI usage
+
+Enable opt-in content capture (`--t3-actions-for PATH` or `--t3-actions`) so diffs, assistant responses, commands and tool outputs are indexed into `audit_fts`. Passing `--screener` or `--investigator` without `--run` prints a preview plan without calling any provider.
 
 ```bash
+# Stage 0 deterministic checks for the current project (or --all-projects) and save findings
 agent-ops audit --since 7d --save
+agent-ops audit --all-projects --since 7d --save
+
+# Full 3-stage audit on a single trace (explicit opt-in --run)
 agent-ops audit --trace <trace-id> --screener claude:haiku --investigator claude:sonnet --run --save
+
+# Inspect a trace's compact overview + deterministic signals, or search FTS5 evidence
 agent-ops audit overview <trace-id>
 agent-ops audit search "assert.Equal" --trace <trace-id>
-agent-ops audit findings --severity high
+agent-ops audit index                              # rebuild audit_fts from existing spans
+
+# List findings and record human feedback
+agent-ops audit findings --severity high --feedback pending
 agent-ops audit feedback <finding-id> confirmed --note "Add AGENTS.md rule"
-agent-ops audit benchmark                          # runs bundled benchmark suite
-agent-ops audit benchmark --suite tai.jsonl        # TAI Track C JSON or JSONL suite
+agent-ops audit feedback <finding-id> false_positive --note "User requested test removal"
 ```
 
-Review saved findings and record human feedback (`Confirm`, `False positive`, `Ignore`) at `http://127.0.0.1:4319/audit`. Each finding links directly to its run in `/traces`. Audit tables (`audit_runs`, `audit_findings`) follow `--minute-days` retention (default 90 days); `audit_fts` tracks raw T3 spans.
+### Findings dashboard and human feedback
+
+Open [Audit](http://127.0.0.1:4319/audit) to filter saved findings by time range, severity, category and feedback status, inspect hydrated evidence steps and root-cause highlights, jump directly to `/traces#<trace_id>`, and record `Confirm` / `False positive` / `Ignore` feedback (`POST /api/audit/feedback`). The summary strip tracks human-confirmed precision over time.
+
+### Benchmarking (TAI Track C)
+
+`agent-ops audit benchmark` evaluates the pipeline against the bundled 10-case suite ([evals/audit_benchmark.json](evals/audit_benchmark.json)) or any [Trajectory Analysis Index (TAI)](https://github.com/evolving-machines-lab/trajectory-analysis-index) Track C JSON array or JSONL file:
+
+```bash
+agent-ops audit benchmark
+agent-ops audit benchmark --suite /path/to/tai.jsonl
+agent-ops audit benchmark --suite /path/to/tai.jsonl --screener claude:haiku --investigator claude:sonnet --run
+```
+
+Reports include precision, recall, F1, false-positive rate, exact-step and within-2-steps root-cause accuracy, Stage 2 escalation rate, token/cost usage, and accuracy broken down by transcript length bucket (`<2K`, `2K-20K`, `20K-100K`, `100K+`).
+
+Audit metadata (`audit_runs`, `audit_findings`) uses `--minute-days` retention (default 90 days) and preserves human-reviewed findings across re-audits; `audit_fts` tracks raw T3 spans (`--raw-days`, default 7 days).
 
 ## Agent evaluations
 
@@ -305,6 +363,8 @@ A trusted adapter executable receives one JSON object with `id` and `prompt` on 
 | `tool_minute`, `tool_hour` | Tool calls, failures and duration per bucket, session and tool. | 90 / 400 days |
 | `latency_minute`, `latency_hour` | API latency histogram (`le_ms`, `count`) per bucket and model. Buckets add up across time. | 90 / 400 days |
 | `metric_minute`, `metric_hour` | Sum of metric deltas per bucket, name, session, model and `type` label. | 90 / 400 days |
+| `audit_runs`, `audit_findings` | Saved trajectory audit runs, deterministic signals, screening scores, findings and human feedback. | 90 days |
+| `audit_fts` | SQLite FTS5 full-text search index over opt-in T3 action evidence (`fileName`, `input`, `output`, `text`, `diff`). | 7 days (tracks `spans`) |
 | `sessions` (view) | Totals per session from `api_hour`. | |
 
 `bucket_ms` is the bucket start in epoch milliseconds. Event names have the `claude_code.`, `codex.` or `grok_code.` prefix removed (`api_request`, `tool_result`, `api_error`).
@@ -396,7 +456,9 @@ The soak uses ports 14317-14319, so it can run next to a normal instance.
 | `src/rollup.rs` | Minute and hour summaries, latency buckets |
 | `src/store.rs` | Schema, batched writes with summaries in one transaction, retention |
 | `src/query.rs` | Read-only SQL guard |
-| `src/local.rs` | T3 and PRQ metadata import and skill summaries |
+| `src/local.rs` | T3 and PRQ metadata import, opt-in action/diff/response capture and skill summaries |
+| `src/audit/` | Trajectory overview, Stage 0 checks, FTS5 investigator tools, LLM screening/investigation and TAI benchmark |
+| `src/eval.rs`, `src/runner/` | Trace checks, decision suites and isolated Go repository evaluations |
 | `src/launchd.rs` | `install` and `uninstall` for the launchd agent |
-| `src/server.rs` | OTLP gRPC and HTTP receivers, writer thread, dashboard API |
+| `src/server.rs` | OTLP gRPC and HTTP receivers, writer thread, dashboard and `/audit` API |
 | `src/bin/loadgen.rs` | Synthetic Claude Code load for soak tests |
