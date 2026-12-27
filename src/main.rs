@@ -21,6 +21,16 @@ USAGE:
   agent-ops eval experiment --provider NAME[:MODEL] --variant NAME=PATH [--run] [--help]
   agent-ops eval trials ADAPTER [--baseline PATH] [--suite PATH] [--trials N] [--timeout S]
   agent-ops eval grade ANSWERS.json [--baseline PATH] [--suite PATH]
+  agent-ops audit [run] [--root PATH | --all-projects] [--db PATH] [--since 7d] [--until-ms N]
+                  [--trace ID] [--screener PROVIDER[:MODEL]] [--investigator PROVIDER[:MODEL]]
+                  [--threshold 0.5] [--max-steps 8] [--timeout 90] [--run] [--save]
+  agent-ops audit overview TRACE_ID [--db PATH]
+  agent-ops audit search QUERY [--trace ID] [--root PATH | --all-projects] [--db PATH] [--limit N]
+  agent-ops audit findings [--severity S] [--category C] [--feedback F] [--trace ID] [--root PATH | --all-projects] [--db PATH]
+  agent-ops audit feedback ID confirmed|false_positive|ignored|clear [--note TEXT] [--db PATH]
+  agent-ops audit index [--db PATH]
+  agent-ops audit benchmark [--suite PATH] [--screener PROVIDER[:MODEL]] [--investigator PROVIDER[:MODEL]]
+                            [--threshold 0.5] [--max-steps 8] [--timeout 90] [--run]
   agent-ops project-id               print local project key for OTLP
   agent-ops project [--root PATH] [sql flags] \"SELECT * FROM project_runs\"
   agent-ops sql    [--db PATH] [--since 6h] [--max-rows N] [--timeout-s N] \"SELECT ...\"
@@ -178,6 +188,7 @@ fn main() {
             if !a.rest.is_empty() { die("project-id takes no arguments"); }
             println!("{}", agent_ops::project::key(std::path::Path::new(".")).unwrap_or_else(|e| die(&e.to_string())));
         }
+        "audit" => run_audit(&mut a),
         "sql" | "project" => {
             let root = (cmd == "project").then(|| PathBuf::from(a.opt("--root").unwrap_or_else(|| ".".into())));
             let path = db_path(&mut a);
@@ -252,5 +263,328 @@ fn main() {
             );
         }
         other => die(&format!("unknown command {other}\n\n{USAGE}")),
+    }
+}
+
+fn run_audit(a: &mut Args) {
+    use agent_ops::audit::{
+        self,
+        benchmark::run_benchmark,
+        llm::{validate_provider_spec, AuditProvider, CliProvider},
+        tools::search_fts,
+        trajectory::{list_candidate_traces, load_trajectory, render_overview},
+        AuditConfig, Category, FindingsFilter, Severity,
+    };
+
+    let sub = match a.rest.first().map(String::as_str) {
+        Some("run" | "overview" | "search" | "findings" | "feedback" | "index" | "benchmark") => {
+            a.rest.remove(0)
+        }
+        _ => "run".to_owned(),
+    };
+
+    match sub.as_str() {
+        "overview" => {
+            let path = db_path(a);
+            let [trace_id] = a.rest.as_slice() else {
+                die("audit overview: expected TRACE_ID");
+            };
+            let conn = open_reader(&path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+            let traj = load_trajectory(&conn, trace_id).unwrap_or_else(|e| die(&e.to_string()));
+            let signals = audit::checks::analyze_deterministic(&traj);
+            println!("{}", render_overview(&traj));
+            if !signals.is_empty() {
+                println!("\nDETERMINISTIC SIGNALS ({}):", signals.len());
+                for s in signals {
+                    println!(
+                        "  [{:?}] {} ({}) steps={:?}: {}",
+                        s.severity,
+                        s.code,
+                        s.category.as_str(),
+                        s.ordinals,
+                        s.summary
+                    );
+                }
+            }
+        }
+        "index" => {
+            let path = db_path(a);
+            if !a.rest.is_empty() {
+                die("audit index: unexpected arguments");
+            }
+            let _st = Store::open(&path).unwrap_or_else(|e| die(&e.to_string()));
+            drop(_st);
+            let mut conn = rusqlite::Connection::open(&path).unwrap_or_else(|e| die(&e.to_string()));
+            conn.execute_batch("PRAGMA busy_timeout=5000;")
+                .unwrap_or_else(|e| die(&e.to_string()));
+            let n = audit::rebuild_fts(&mut conn).unwrap_or_else(|e| die(&e.to_string()));
+            println!("{}", serde_json::json!({"indexed_steps": n}));
+        }
+        "search" => {
+            let path = db_path(a);
+            let all_projects = a.flag("--all-projects");
+            let root = a.opt("--root").map(PathBuf::from);
+            let trace = a.opt("--trace");
+            let limit = a.num("--limit", 20).clamp(1, 50) as usize;
+            let [query] = a.rest.as_slice() else {
+                die("audit search: expected one QUERY argument");
+            };
+            let project = if all_projects || trace.is_some() {
+                None
+            } else {
+                let dir = root.unwrap_or_else(|| PathBuf::from("."));
+                Some(agent_ops::project::key(&dir).unwrap_or_else(|e| die(&e.to_string())))
+            };
+            let conn = open_reader(&path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+            let hits = search_fts(&conn, query, trace.as_deref(), project.as_deref(), limit)
+                .unwrap_or_else(|e| die(&e.to_string()));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&hits).expect("serialize")
+            );
+        }
+        "findings" => {
+            let path = db_path(a);
+            let all_projects = a.flag("--all-projects");
+            let root = a.opt("--root").map(PathBuf::from);
+            let trace_id = a.opt("--trace");
+            let severity = a.opt("--severity").map(|s| {
+                Severity::parse(&s)
+                    .unwrap_or_else(|| die(&format!("unknown severity '{s}' (high|medium|low|info)")))
+            });
+            let category = a.opt("--category").map(|s| {
+                Category::parse(&s).unwrap_or_else(|| die(&format!("unknown category '{s}'")))
+            });
+            let feedback = a.opt("--feedback");
+            let limit = a.num("--limit", 200).clamp(1, 2_000) as usize;
+            if !a.rest.is_empty() {
+                die("audit findings: unexpected arguments");
+            }
+            let project = if all_projects || trace_id.is_some() {
+                None
+            } else if let Some(dir) = root {
+                Some(agent_ops::project::key(&dir).unwrap_or_else(|e| die(&e.to_string())))
+            } else {
+                None
+            };
+            let conn = open_reader(&path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+            let items = audit::list_findings(
+                &conn,
+                &FindingsFilter {
+                    project,
+                    trace_id,
+                    severity,
+                    category,
+                    feedback,
+                    limit,
+                },
+            )
+            .unwrap_or_else(|e| die(&e.to_string()));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&items).expect("serialize")
+            );
+        }
+        "feedback" => {
+            let path = db_path(a);
+            let note = a.opt("--note");
+            let [id_str, value] = a.rest.as_slice() else {
+                die("audit feedback: expected ID confirmed|false_positive|ignored|clear");
+            };
+            let id: i64 = id_str
+                .parse()
+                .unwrap_or_else(|_| die("audit feedback: ID must be an integer"));
+            let _ = Store::open(&path).unwrap_or_else(|e| die(&e.to_string()));
+            let conn = rusqlite::Connection::open(&path).unwrap_or_else(|e| die(&e.to_string()));
+            conn.execute_batch("PRAGMA busy_timeout=5000;")
+                .unwrap_or_else(|e| die(&e.to_string()));
+            audit::set_feedback(&conn, id, Some(value), note.as_deref())
+                .unwrap_or_else(|e| die(&e.to_string()));
+            println!(
+                "{}",
+                serde_json::json!({"ok": true, "id": id, "feedback": value})
+            );
+        }
+        "benchmark" => {
+            let suite = a.opt("--suite").map(PathBuf::from);
+            let screener_spec = a.opt("--screener");
+            let investigator_spec = a.opt("--investigator");
+            let threshold: f64 = a
+                .opt("--threshold")
+                .map(|s| s.parse().unwrap_or_else(|_| die("--threshold: not a float")))
+                .unwrap_or(0.5);
+            let max_steps = a.num("--max-steps", 8).clamp(1, 20) as usize;
+            let timeout_s = a.num("--timeout", 90).max(1) as u64;
+            let run_llm = a.flag("--run");
+            if !a.rest.is_empty() {
+                die("audit benchmark: unexpected arguments");
+            }
+            if let Some(s) = &screener_spec {
+                validate_provider_spec(s, run_llm).unwrap_or_else(|e| die(&e.to_string()));
+            }
+            if let Some(s) = &investigator_spec {
+                validate_provider_spec(s, run_llm).unwrap_or_else(|e| die(&e.to_string()));
+            }
+            if (screener_spec.is_some() || investigator_spec.is_some()) && !run_llm {
+                let (label, cases) =
+                    audit::benchmark::load_suite(suite.as_deref()).unwrap_or_else(|e| die(&e.to_string()));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mode": "preview",
+                        "suite": label,
+                        "cases": cases.len(),
+                        "screener": screener_spec,
+                        "investigator": investigator_spec,
+                        "note": "Pass --run to send benchmark trajectories to providers, or omit provider flags to benchmark Stage 0 deterministic checks."
+                    }))
+                    .expect("serialize")
+                );
+                return;
+            }
+            let scr = screener_spec
+                .map(|s| CliProvider::new(s).unwrap_or_else(|e| die(&e.to_string())));
+            let inv = investigator_spec
+                .map(|s| CliProvider::new(s).unwrap_or_else(|e| die(&e.to_string())));
+            let cfg = AuditConfig {
+                threshold,
+                max_steps,
+                timeout_s,
+            };
+            let report = run_benchmark(
+                suite.as_deref(),
+                &cfg,
+                scr.as_ref().map(|p| p as &dyn AuditProvider),
+                inv.as_ref().map(|p| p as &dyn AuditProvider),
+            )
+            .unwrap_or_else(|e| die(&e.to_string()));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).expect("serialize")
+            );
+        }
+        "run" => {
+            let path = db_path(a);
+            let all_projects = a.flag("--all-projects");
+            let root = a.opt("--root").map(PathBuf::from);
+            let trace = a.opt("--trace");
+            let to = a.num("--until-ms", agent_ops::now_ms());
+            let since = a.opt("--since").unwrap_or_else(|| "7d".into());
+            let window = parse_duration_ms(&since)
+                .filter(|n| *n > 0 && *n <= to)
+                .unwrap_or_else(|| die("invalid --since duration"));
+            let screener_spec = a.opt("--screener");
+            let investigator_spec = a.opt("--investigator");
+            let threshold: f64 = a
+                .opt("--threshold")
+                .map(|s| s.parse().unwrap_or_else(|_| die("--threshold: not a float")))
+                .unwrap_or(0.5);
+            let max_steps = a.num("--max-steps", 8).clamp(1, 20) as usize;
+            let timeout_s = a.num("--timeout", 90).max(1) as u64;
+            let run_llm = a.flag("--run");
+            let save = a.flag("--save");
+            if !a.rest.is_empty() {
+                die(&format!("audit: unexpected argument {}", a.rest[0]));
+            }
+            if let Some(s) = &screener_spec {
+                validate_provider_spec(s, run_llm).unwrap_or_else(|e| die(&e.to_string()));
+            }
+            if let Some(s) = &investigator_spec {
+                validate_provider_spec(s, run_llm).unwrap_or_else(|e| die(&e.to_string()));
+            }
+
+            let project = if all_projects || trace.is_some() {
+                None
+            } else {
+                let dir = root.unwrap_or_else(|| PathBuf::from("."));
+                Some(agent_ops::project::key(&dir).unwrap_or_else(|e| die(&e.to_string())))
+            };
+
+            let conn = open_reader(&path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+            let traces = if let Some(tid) = trace {
+                vec![tid]
+            } else {
+                list_candidate_traces(&conn, project.as_deref(), to - window, to)
+                    .unwrap_or_else(|e| die(&e.to_string()))
+            };
+
+            // Preview mode when LLM providers are requested without --run
+            if (screener_spec.is_some() || investigator_spec.is_some()) && !run_llm {
+                let mut flagged_stage0 = 0usize;
+                for tid in &traces {
+                    if let Ok(t) = load_trajectory(&conn, tid) {
+                        let sigs = audit::checks::analyze_deterministic(&t);
+                        if sigs.iter().any(|s| s.weight >= threshold) {
+                            flagged_stage0 += 1;
+                        }
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mode": "preview",
+                        "candidate_runs": traces.len(),
+                        "stage0_flagged": flagged_stage0,
+                        "screener": screener_spec,
+                        "investigator": investigator_spec,
+                        "threshold": threshold,
+                        "note": "Pass --run to send redacted trajectories to providers, or omit provider flags to run local Stage 0 checks."
+                    }))
+                    .expect("serialize")
+                );
+                return;
+            }
+
+            let scr = screener_spec
+                .map(|s| CliProvider::new(s).unwrap_or_else(|e| die(&e.to_string())));
+            let inv = investigator_spec
+                .map(|s| CliProvider::new(s).unwrap_or_else(|e| die(&e.to_string())));
+            let cfg = AuditConfig {
+                threshold,
+                max_steps,
+                timeout_s,
+            };
+
+            let mut results = Vec::with_capacity(traces.len());
+            for tid in &traces {
+                let res = audit::audit_trace(
+                    &conn,
+                    tid,
+                    &cfg,
+                    scr.as_ref().map(|p| p as &dyn AuditProvider),
+                    inv.as_ref().map(|p| p as &dyn AuditProvider),
+                )
+                .unwrap_or_else(|e| die(&e.to_string()));
+                results.push(res);
+            }
+            drop(conn);
+
+            if save {
+                let _ = Store::open(&path).unwrap_or_else(|e| die(&e.to_string()));
+                let mut rw =
+                    rusqlite::Connection::open(&path).unwrap_or_else(|e| die(&e.to_string()));
+                rw.execute_batch("PRAGMA busy_timeout=5000;")
+                    .unwrap_or_else(|e| die(&e.to_string()));
+                for res in &results {
+                    audit::save_result(&mut rw, res).unwrap_or_else(|e| die(&e.to_string()));
+                }
+            }
+
+            let flagged = results.iter().filter(|r| r.status == "flagged").count();
+            let findings_total: usize = results.iter().map(|r| r.findings.len()).sum();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mode": if run_llm { "llm" } else { "deterministic" },
+                    "saved": save,
+                    "audited_runs": results.len(),
+                    "flagged_runs": flagged,
+                    "findings_total": findings_total,
+                    "runs": results,
+                }))
+                .expect("serialize")
+            );
+        }
+        _ => unreachable!(),
     }
 }

@@ -138,13 +138,34 @@ export OTEL_RESOURCE_ATTRIBUTES="${OTEL_RESOURCE_ATTRIBUTES:+$OTEL_RESOURCE_ATTR
 agent-ops serve --t3-db "$HOME/.t3/userdata/statev2.sqlite" --t3-actions-for "$PWD"
 ```
 
-This captures content for the selected project and linked worktrees within raw retention (default seven days), including earlier runs. Other projects retain metadata only. Use an absolute path with launchd. The broader `--t3-actions` flag captures **all projects** instead. It adds command and dynamic tool inputs and outputs plus user messages to span attributes. Each field is capped at 16,384 characters. Reasoning items and assistant messages remain metadata only. The separate `--keep-content` flag governs OTLP.
+This captures content for the selected project and linked worktrees within raw retention (default seven days), including earlier runs. Other projects retain metadata only. Use an absolute path with launchd. The broader `--t3-actions` flag captures **all projects** instead. It adds command and dynamic tool inputs and outputs, user and assistant messages, file changes/diffs, and search patterns to span attributes and indexes them into SQLite FTS5 (`audit_fts`) for trajectory auditing. Command/tool fields are capped at 16,384 characters; assistant responses and diffs are capped at 32,768 characters. Reasoning items remain metadata only. The separate `--keep-content` flag governs OTLP.
 
 Secret filtering runs even with content capture enabled. It replaces a matching field with `[REDACTED]` before storage. It checks T3 action content, OTLP attribute values and common credential keys, log names, metric names and span names. Patterns include authorization headers, private keys, credential assignments, URLs with user info and common provider tokens. On first startup the daemon also filters existing T3 action fields. Historical OTLP rows, backups and the T3 source database are unchanged.
 
 Filtering is best effort. It can hide useful output or miss unlabelled, encoded or split secrets. These fields can still contain credentials, private code and personal data. Anyone with database or query API access can read them. Keep the database private and the server on loopback. Removing the flag stops new capture. Reimported runs lose content, but older rows can remain until pruning.
 
 The [agent-retro skill](.agents/skills/agent-retro/SKILL.md) starts with aggregate counts and inspects selected runs for failed attempts, corrections and repeatable procedures. To use it in other projects, copy its directory to your agent's user skills directory.
+
+## Trajectory auditing
+
+`agent-ops audit` audits completed T3 runs across three stages:
+
+- **Stage 0 (deterministic, local):** Runs zero-cost checks for unrecovered test failures, test edits/assertion removals after failures (`reward_hacking`), false completion claims, skipped verification, edits after the last passing test, repeated failed commands, retries after user denials, concealed failures, environment blockers, and incomplete evidence.
+- **Stage 1 (cheap screening, opt-in `--run`):** Sends a compact step overview, deterministic signals, user messages, and final answer to `--screener PROVIDER[:MODEL]` for structured risk scoring across 10 categories.
+- **Stage 2 (read-only investigator, opt-in `--run`):** Escalates flagged runs to `--investigator PROVIDER[:MODEL]` with read-only tools (`get_overview`, `get_step`, `get_steps`, `search_actions` over SQLite FTS5, `get_diff`, `get_instructions`, `get_test_history`, `get_user_messages`) to inspect evidence and produce findings or `clean` / `inconclusive` verdicts.
+
+```bash
+agent-ops audit --since 7d --save
+agent-ops audit --trace <trace-id> --screener claude:haiku --investigator claude:sonnet --run --save
+agent-ops audit overview <trace-id>
+agent-ops audit search "assert.Equal" --trace <trace-id>
+agent-ops audit findings --severity high
+agent-ops audit feedback <finding-id> confirmed --note "Add AGENTS.md rule"
+agent-ops audit benchmark                          # runs bundled benchmark suite
+agent-ops audit benchmark --suite tai.jsonl        # TAI Track C JSON or JSONL suite
+```
+
+Review saved findings and record human feedback (`Confirm`, `False positive`, `Ignore`) at `http://127.0.0.1:4319/audit`. Each finding links directly to its run in `/traces`. Audit tables (`audit_runs`, `audit_findings`) follow `--minute-days` retention (default 90 days); `audit_fts` tracks raw T3 spans.
 
 ## Agent evaluations
 

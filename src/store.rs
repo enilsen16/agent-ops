@@ -23,6 +23,7 @@ pub(crate) enum WriteOp {
     RebuildSkillDay { first_ms: i64, today_ms: i64 },
     InsertPrqSpans(Vec<Span>),
     ImportOpencode(Vec<(String, Event)>),
+    SetAuditFeedback { id: i64, feedback: Option<String>, note: Option<String> },
 }
 
 impl Batch {
@@ -167,6 +168,59 @@ SELECT session_id, service,
        sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
        sum(cache_read_tokens) AS cache_read_tokens, sum(cost_usd) AS cost_usd
 FROM api_hour WHERE session_id <> '' GROUP BY session_id, service;
+
+CREATE TABLE IF NOT EXISTS audit_runs (
+  trace_id TEXT PRIMARY KEY,
+  session_id TEXT,
+  project TEXT,
+  provider TEXT,
+  model TEXT,
+  run_start_ms INTEGER NOT NULL,
+  audited_ms INTEGER NOT NULL,
+  stage TEXT NOT NULL,
+  status TEXT NOT NULL,
+  requires_review INTEGER NOT NULL DEFAULT 0,
+  max_score REAL,
+  screening_json TEXT,
+  signals_json TEXT NOT NULL,
+  usage_json TEXT NOT NULL,
+  screener TEXT,
+  investigator TEXT
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS audit_runs_time ON audit_runs(audited_ms);
+CREATE INDEX IF NOT EXISTS audit_runs_project ON audit_runs(project, run_start_ms);
+
+CREATE TABLE IF NOT EXISTS audit_findings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  trace_id TEXT NOT NULL,
+  session_id TEXT,
+  project TEXT,
+  category TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  verdict TEXT NOT NULL,
+  confidence REAL,
+  root_cause_ordinal INTEGER,
+  evidence_ordinals TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  recommendation TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  feedback TEXT,
+  feedback_note TEXT,
+  created_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_findings_trace ON audit_findings(trace_id);
+CREATE INDEX IF NOT EXISTS audit_findings_severity ON audit_findings(severity, created_ms);
+CREATE INDEX IF NOT EXISTS audit_findings_category ON audit_findings(category, created_ms);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS audit_fts USING fts5(
+  trace_id UNINDEXED,
+  ordinal UNINDEXED,
+  kind UNINDEXED,
+  name,
+  content,
+  tokenize = 'porter unicode61'
+);
 ",
     );
     s
@@ -260,6 +314,18 @@ impl Store {
         import_opencode_conn(&mut self.conn, records)
     }
 
+    pub(crate) fn set_audit_feedback(
+        &mut self,
+        id: i64,
+        feedback: Option<&str>,
+        note: Option<&str>,
+    ) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE audit_findings SET feedback=?1, feedback_note=?2, updated_ms=?3 WHERE id=?4",
+            params![feedback, note, crate::now_ms(), id],
+        )
+    }
+
     pub fn prune(&mut self, now_ms: i64, r: &Retention) -> rusqlite::Result<PruneStats> {
         let raw_cut = now_ms - r.raw_days * DAY_MS;
         let min_cut = now_ms - r.minute_days * DAY_MS;
@@ -289,6 +355,9 @@ impl Store {
         }
         tx.execute("DELETE FROM opencode_seen WHERE ts_ms < ?1", [hour_cut.min(min_cut).min(raw_cut)])?;
         tx.execute("DELETE FROM skill_day WHERE day_ms < ?1", [min_cut])?;
+        tx.execute("DELETE FROM audit_fts WHERE trace_id NOT IN (SELECT DISTINCT trace_id FROM spans WHERE service='t3')", [])?;
+        tx.execute("DELETE FROM audit_runs WHERE audited_ms < ?1", [min_cut])?;
+        tx.execute("DELETE FROM audit_findings WHERE created_ms < ?1", [min_cut])?;
         tx.execute("DELETE FROM delta_state WHERE seen_ms < ?1", [now_ms - DAY_MS])?;
         tx.commit()?;
         self.conn.execute_batch(
@@ -325,9 +394,46 @@ pub(crate) fn replace_t3_run_conn(conn: &mut Connection, trace_id: &str, spans: 
         let mut del = tx.prepare_cached("DELETE FROM spans WHERE service='t3' AND trace_id=?1")?;
         del.execute([trace_id])?;
     }
+    {
+        let mut del_fts = tx.prepare_cached("DELETE FROM audit_fts WHERE trace_id=?1")?;
+        del_fts.execute([trace_id])?;
+    }
     insert_spans(&tx, spans)?;
+    index_spans_fts(&tx, spans)?;
     tx.commit()?;
     Ok(spans.len())
+}
+
+pub(crate) fn span_searchable_content(attrs: &serde_json::Map<String, serde_json::Value>) -> String {
+    let mut parts = Vec::new();
+    for key in ["fileName", "input", "output", "text", "diff"] {
+        if let Some(s) = attrs.get(key).and_then(|v| v.as_str()) {
+            if !s.is_empty() && s != crate::redact::MASK {
+                parts.push(s);
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+pub(crate) fn index_spans_fts(tx: &Transaction, spans: &[Span]) -> rusqlite::Result<usize> {
+    let mut st = tx.prepare_cached(
+        "INSERT INTO audit_fts (trace_id, ordinal, kind, name, content) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut count = 0;
+    for s in spans {
+        let Some(kind) = s.attrs.get("kind").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let content = span_searchable_content(&s.attrs);
+        if content.is_empty() {
+            continue;
+        }
+        let ordinal = s.attrs.get("ordinal").and_then(|v| v.as_i64()).unwrap_or(0);
+        st.execute(params![s.trace_id, ordinal, kind, s.name, content])?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 pub(crate) fn rebuild_skill_day_conn(conn: &mut Connection, first_ms: i64, today_ms: i64) -> rusqlite::Result<()> {

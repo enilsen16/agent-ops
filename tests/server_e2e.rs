@@ -77,7 +77,12 @@ async fn grpc_and_http_ingest_reach_rollups_and_the_query_api() {
         assert_eq!(http(&otlp3, "127.0.0.1", "POST", "/v1/logs", "application/json", b"{").0, 400);
         assert_eq!(http(&otlp3, "127.0.0.1", "POST", "/v1/logs", "text/plain", b"{}").0, 415);
         assert_eq!(http(&ui3, "localhost", "GET", "/traces", "text/plain", b"").0, 200);
+        assert_eq!(http(&ui3, "localhost", "GET", "/audit", "text/plain", b"").0, 200);
         assert_eq!(http(&ui3, "localhost", "GET", "/otel", "text/plain", b"").0, 200);
+        let bad_fb = serde_json::json!({"id": 1, "feedback": "bogus"}).to_string();
+        assert_eq!(http(&ui3, "localhost", "POST", "/api/audit/feedback", "application/json", bad_fb.as_bytes()).0, 400);
+        let ok_fb = serde_json::json!({"id": 1, "feedback": "confirmed", "note": "checked"}).to_string();
+        assert_eq!(http(&ui3, "localhost", "POST", "/api/audit/feedback", "application/json", ok_fb.as_bytes()).0, 200);
         let trace = "1234567890abcdef1234567890abcdef";
         let resource = serde_json::json!({"attributes":[{"key":"service.name","value":{"stringValue":"t3code-server"}}]});
         let span = serde_json::json!({"traceId":trace,"spanId":"1234567890abcdef","name":"test.call","startTimeUnixNano":"1700000000000000000",

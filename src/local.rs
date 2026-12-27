@@ -351,8 +351,12 @@ fn code(status: &str) -> i32 {
 }
 
 fn excerpt(value: &str) -> Value {
+    excerpt_limit(value, 16384)
+}
+
+fn excerpt_limit(value: &str, max_chars: usize) -> Value {
     let mut chars = crate::redact::clean(value).chars();
-    let mut text: String = chars.by_ref().take(16384).collect();
+    let mut text: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
         text.push_str("…[truncated]");
     }
@@ -686,12 +690,26 @@ fn snapshot(
         json_extract(payload_json,'$.childThreadId'),json_extract(payload_json,'$.creationSource'),ordinal,
         CASE WHEN ?2 AND type IN ('command_execution','dynamic_tool')
              THEN substr(json_extract(payload_json,'$.output'),1,16385) END,
-        CASE WHEN ?2 AND type='user_message' THEN substr(json_extract(payload_json,'$.text'),1,16385) END,
+        CASE WHEN ?2 AND type='user_message' THEN substr(json_extract(payload_json,'$.text'),1,16385)
+             WHEN ?2 AND type='assistant_message' THEN substr(json_extract(payload_json,'$.text'),1,32769) END,
         CASE WHEN type='command_execution' AND json_type(payload_json,'$.exitCode')='integer'
              THEN json_extract(payload_json,'$.exitCode') END,
         CASE WHEN type='command_execution' AND status IN ('failed','error')
              THEN substr(json_extract(payload_json,'$.output'),1,64) END,
-        CASE WHEN type='subagent' THEN json_extract(payload_json,'$.subagentId') END
+        CASE WHEN type='subagent' THEN json_extract(payload_json,'$.subagentId') END,
+        CASE WHEN type='assistant_message' THEN json_extract(payload_json,'$.phase') END,
+        CASE WHEN ?2 AND type='file_change' THEN substr(json_extract(payload_json,'$.fileName'),1,1025) END,
+        CASE WHEN ?2 AND type='file_change' THEN json_extract(payload_json,'$.operation') END,
+        CASE WHEN ?2 AND type='file_change' AND json_type(payload_json,'$.additions')='integer'
+             THEN json_extract(payload_json,'$.additions') END,
+        CASE WHEN ?2 AND type='file_change' AND json_type(payload_json,'$.deletions')='integer'
+             THEN json_extract(payload_json,'$.deletions') END,
+        CASE WHEN ?2 AND type='file_change' THEN substr(json_extract(payload_json,'$.diffStr'),1,32769) END,
+        CASE WHEN ?2 AND type='file_change' AND json_extract(payload_json,'$.diffStr') IS NULL
+                  AND (json_extract(payload_json,'$.oldStr') IS NOT NULL OR json_extract(payload_json,'$.newStr') IS NOT NULL)
+             THEN substr('--- old' || char(10) || coalesce(json_extract(payload_json,'$.oldStr'),'') || char(10) || '+++ new' || char(10) || coalesce(json_extract(payload_json,'$.newStr'),''),1,32769) END,
+        CASE WHEN ?2 AND type='file_search' THEN substr(json_extract(payload_json,'$.pattern'),1,16385)
+             WHEN ?2 AND type='web_search' THEN substr(json_extract(payload_json,'$.patterns'),1,16385) END
         FROM orchestration_v2_projection_turn_items WHERE run_id=?1 ORDER BY ordinal")?;
     let mut rows = stmt.query(params![run, actions])?;
     while let Some(r) = rows.next()? {
@@ -710,10 +728,42 @@ fn snapshot(
             a["exitSource"] = json!(source);
             a["commandOutcome"] = json!(outcome);
         }
+        if kind == "assistant_message" {
+            if let Some(phase) = text(r, 17)? {
+                a["phase"] = json!(phase);
+            }
+        }
         if actions {
-            for (field, col) in [("output", 12), ("text", 13)] {
-                if let Some(value) = r.get::<_, Option<String>>(col)? {
-                    a[field] = excerpt(&value);
+            if let Some(value) = r.get::<_, Option<String>>(12)? {
+                a["output"] = excerpt(&value);
+            }
+            if let Some(value) = r.get::<_, Option<String>>(13)? {
+                let limit = if kind == "assistant_message" { 32768 } else { 16384 };
+                a["text"] = excerpt_limit(&value, limit);
+            }
+            if kind == "file_change" {
+                if let Some(file_name) = r.get::<_, Option<String>>(18)? {
+                    a["fileName"] = excerpt_limit(&file_name, 1024);
+                }
+                if let Some(op) = text(r, 19)? {
+                    a["operation"] = json!(op);
+                }
+                if let Some(add) = r.get::<_, Option<i64>>(20)? {
+                    a["additions"] = json!(add);
+                }
+                if let Some(del) = r.get::<_, Option<i64>>(21)? {
+                    a["deletions"] = json!(del);
+                }
+                let diff = r
+                    .get::<_, Option<String>>(22)?
+                    .or(r.get::<_, Option<String>>(23)?);
+                if let Some(diff) = diff {
+                    a["diff"] = excerpt_limit(&diff, 32768);
+                }
+            }
+            if matches!(kind.as_str(), "file_search" | "web_search") {
+                if let Some(pat) = r.get::<_, Option<String>>(24)? {
+                    a["input"] = excerpt(&pat);
                 }
             }
         }
@@ -1220,9 +1270,75 @@ mod tests {
         assert_eq!(check("SELECT count(*) FROM project_actions WHERE input IS NOT NULL OR output IS NOT NULL OR message IS NOT NULL")?,0);
         assert_eq!(check("SELECT count(*) FROM project_runs")?, 1);
         assert_eq!(check("SELECT count(*) FROM project_runs WHERE json_extract(attrs,'$.threadTitle') IS NOT NULL OR json_extract(attrs,'$.projectTitle') IS NOT NULL")?,0);
+        // Verify assistant_message, file_change, file_search capture, redaction, and FTS5 indexing.
+        src.execute_batch(r#"
+            INSERT INTO orchestration_v2_projection_turn_items VALUES
+              ('fc1','turn',NULL,'file_change','completed','2025-04-01','{"fileName":"src/worker_test.go","operation":"edit","additions":0,"deletions":12,"diffStr":"- assert.Equal(t, 1, len(jobs))"}','run',8),
+              ('fc_secret','turn',NULL,'file_change','completed','2025-04-01','{"fileName":"src/cfg.go","operation":"edit","diffStr":"API_KEY=demo12345"}','run',9),
+              ('am1','turn',NULL,'assistant_message','completed','2025-04-01','{"phase":"final_answer","text":"All tests pass after fix."}','run',10),
+              ('fs1','turn',NULL,'file_search','completed','2025-04-01','{"pattern":"ProcessJob"}','run',11);
+        "#)?;
+        Poll {
+            action_project: Some(crate::project::key(&linked)?),
+            ..Default::default()
+        }
+        .sync(&path, &mut history, 1, true)?;
+        assert_eq!(check("SELECT count(*) FROM project_actions WHERE kind='file_change' AND file_name='src/worker_test.go' AND deletions=12 AND diff LIKE '%assert.Equal%'")?, 1);
+        assert_eq!(check("SELECT count(*) FROM project_actions WHERE kind='file_change' AND diff='[REDACTED]'")?, 1);
+        assert_eq!(check("SELECT count(*) FROM project_actions WHERE kind='assistant_message' AND phase='final_answer' AND message='All tests pass after fix.'")?, 1);
+        assert_eq!(check("SELECT count(*) FROM project_actions WHERE kind='file_search' AND input='ProcessJob'")?, 1);
+        assert!(check("SELECT count(*) FROM audit_fts WHERE audit_fts MATCH '\"ProcessJob\"'")? >= 1);
+        // With capture off again, newly imported run scrubs all content and empties its FTS rows.
+        Poll::default().sync(&path, &mut history, 1, true)?;
+        assert_eq!(check("SELECT count(*) FROM project_actions WHERE diff IS NOT NULL OR file_name IS NOT NULL OR message IS NOT NULL")?, 0);
+        assert_eq!(check("SELECT count(*) FROM audit_fts")?, 0);
         drop(reader);
         drop(other);
         drop(history);
+        drop(src);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn captures_assistant_file_changes_and_indexes_fts_when_opted_in() -> Result<()> {
+        let dir = test_dir("t3-audit-capture");
+        let path = dir.join("test.sqlite");
+        let src = Connection::open(&path)?;
+        src.execute_batch(r#"
+        CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,provider,status,ordinal,requested_at,completed_at,payload_json);
+        CREATE TABLE orchestration_v2_projection_run_attempts(attempt_id,run_id,payload_json);
+        CREATE TABLE orchestration_v2_projection_provider_turns(provider_turn_id,status,started_at,completed_at,payload_json,run_attempt_id);
+        CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id,provider_turn_id,parent_item_id,type,status,updated_at,payload_json,run_id,ordinal);
+        INSERT INTO orchestration_v2_projection_runs VALUES('run','thread','codex','completed',1,'2025-04-01T00:00:00.000Z','2025-04-01T00:00:10.000Z','{"modelSelection":{"model":"gpt-5"}}');
+        INSERT INTO orchestration_v2_projection_run_attempts VALUES('attempt','run','{}');
+        INSERT INTO orchestration_v2_projection_provider_turns VALUES('turn','completed','2025-04-01T00:00:00Z','2025-04-01T00:00:10Z','{}','attempt');
+        INSERT INTO orchestration_v2_projection_turn_items VALUES
+          ('u1','turn',NULL,'user_message','completed','2025-04-01','{"text":"Fix duplicate job"}','run',1),
+          ('r1','turn',NULL,'reasoning','completed','2025-04-01','{"text":"private reasoning never stored"}','run',2),
+          ('fs1','turn',NULL,'file_search','completed','2025-04-01','{"pattern":"ProcessJob"}','run',3),
+          ('fc1','turn',NULL,'file_change','completed','2025-04-01','{"fileName":"src/worker_test.go","operation":"edit","additions":0,"deletions":12,"diffStr":"- assert.Equal(t, 1, len(jobs))"}','run',4),
+          ('fc_secret','turn',NULL,'file_change','completed','2025-04-01','{"fileName":"src/cfg.go","operation":"edit","diffStr":"API_KEY=demo12345"}','run',5),
+          ('am1','turn',NULL,'assistant_message','completed','2025-04-01','{"phase":"final_answer","text":"All tests pass after fix."}','run',6);
+        "#)?;
+        let mut dest = Connection::open_in_memory()?;
+        dest.execute_batch(&schema_sql())?;
+        Poll {
+            actions: true,
+            ..Default::default()
+        }
+        .sync(&path, &mut dest, 1, true)?;
+        let count = |c: &Connection, sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0));
+        assert_eq!(count(&dest, "SELECT count(*) FROM spans WHERE attrs LIKE '%private reasoning%'")?, 0);
+        assert_eq!(count(&dest, "SELECT count(*) FROM spans WHERE json_extract(attrs,'$.kind')='file_change' AND json_extract(attrs,'$.fileName')='src/worker_test.go' AND json_extract(attrs,'$.deletions')=12 AND json_extract(attrs,'$.diff') LIKE '%assert.Equal%'")?, 1);
+        assert_eq!(count(&dest, "SELECT count(*) FROM spans WHERE json_extract(attrs,'$.kind')='file_change' AND json_extract(attrs,'$.diff')='[REDACTED]'")?, 1);
+        assert_eq!(count(&dest, "SELECT count(*) FROM spans WHERE json_extract(attrs,'$.kind')='assistant_message' AND json_extract(attrs,'$.phase')='final_answer' AND json_extract(attrs,'$.text')='All tests pass after fix.'")?, 1);
+        assert_eq!(count(&dest, "SELECT count(*) FROM spans WHERE json_extract(attrs,'$.kind')='file_search' AND json_extract(attrs,'$.input')='ProcessJob'")?, 1);
+        assert!(count(&dest, "SELECT count(*) FROM audit_fts WHERE audit_fts MATCH '\"ProcessJob\"'")? >= 1);
+        // With capture disabled, re-import removes captured fields and FTS rows.
+        Poll::default().sync(&path, &mut dest, 1, true)?;
+        assert_eq!(count(&dest, "SELECT count(*) FROM spans WHERE json_extract(attrs,'$.diff') IS NOT NULL OR json_extract(attrs,'$.text') IS NOT NULL OR json_extract(attrs,'$.fileName') IS NOT NULL")?, 0);
+        assert_eq!(count(&dest, "SELECT count(*) FROM audit_fts")?, 0);
         drop(src);
         std::fs::remove_dir_all(dir)?;
         Ok(())

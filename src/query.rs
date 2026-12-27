@@ -72,9 +72,18 @@ impl From<rusqlite::Error> for QueryError {
     }
 }
 
-// These only read schema; their argument is a table or index name, never a new setting.
-const SCHEMA_PRAGMAS: [&str; 8] =
-    ["table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "function_list"];
+// These only read schema or change-counter metadata; never a writable setting.
+const SCHEMA_PRAGMAS: [&str; 9] = [
+    "table_info",
+    "table_xinfo",
+    "table_list",
+    "index_list",
+    "index_info",
+    "index_xinfo",
+    "foreign_key_list",
+    "function_list",
+    "data_version",
+];
 
 fn authorize(ctx: AuthContext<'_>) -> Authorization {
     match ctx.action {
@@ -122,7 +131,14 @@ fn reader(path: &Path, project: Option<String>) -> rusqlite::Result<Connection> 
                      json_extract(s.attrs,'$.commandOutcome') AS command_outcome,
                      json_extract(s.attrs,'$.testRunner') AS test_runner,
                      json_extract(s.attrs,'$.testKey') AS test_key,
-                     json_extract(r.attrs,'$.provider') AS provider
+                     json_extract(r.attrs,'$.provider') AS provider,
+                     json_extract(s.attrs,'$.phase') AS phase,
+                     json_extract(s.attrs,'$.fileName') AS file_name,
+                     json_extract(s.attrs,'$.operation') AS file_operation,
+                     json_extract(s.attrs,'$.additions') AS additions,
+                     json_extract(s.attrs,'$.deletions') AS deletions,
+                     json_extract(s.attrs,'$.diff') AS diff,
+                     json_extract(s.attrs,'$.childThread') AS child_thread
               FROM main.spans s JOIN project_runs r ON r.trace_id=s.trace_id
               WHERE s.service='t3' AND json_extract(s.attrs,'$.kind') IS NOT NULL;
             ")?;

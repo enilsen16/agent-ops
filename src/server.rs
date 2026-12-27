@@ -190,6 +190,15 @@ fn writer_loop(
                     eprintln!("agent-ops: OpenCode write failed: {e}");
                 }
             },
+            Ok(WriteOp::SetAuditFeedback { id, feedback, note }) => {
+                match store.set_audit_feedback(id, feedback.as_deref(), note.as_deref()) {
+                    Ok(_) => dirty_cache = true,
+                    Err(e) => {
+                        counters.write_errors.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("agent-ops: audit feedback write failed: {e}");
+                    }
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 if pending.rows() == 0 && dirty_cache {
                     store.shrink_memory();
@@ -353,6 +362,42 @@ async fn api_dashboard(State(a): State<App>, AxPath(id): AxPath<String>) -> Resp
     }
 }
 
+#[derive(Deserialize)]
+struct FeedbackBody {
+    id: i64,
+    feedback: Option<String>,
+    note: Option<String>,
+}
+
+async fn api_audit_feedback(State(a): State<App>, Json(body): Json<FeedbackBody>) -> Response {
+    let feedback = match crate::audit::validate_feedback(body.feedback.as_deref()) {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    let note = body
+        .note
+        .map(|s| s.trim().chars().take(1000).collect::<String>())
+        .filter(|s| !s.is_empty());
+    match a.tx.try_send(WriteOp::SetAuditFeedback {
+        id: body.id,
+        feedback,
+        note,
+    }) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "writer busy" })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_stats(State(a): State<App>) -> Response {
     let c = &a.counters;
     let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -445,9 +490,11 @@ pub async fn serve(cfg: Config) -> Result<(), Box<dyn std::error::Error + Send +
         .route("/", get(index))
         .route("/otel", get(|| async { axum::response::Html(include_str!("../assets/otel.html")) }))
         .route("/traces", get(|| async { axum::response::Html(include_str!("../assets/traces.html")) }))
+        .route("/audit", get(|| async { axum::response::Html(include_str!("../assets/audit.html")) }))
         .route("/assets/ui.css", get(ui_css))
         .route("/assets/echarts.min.js", get(echarts))
         .route("/api/query", post(api_query))
+        .route("/api/audit/feedback", post(api_audit_feedback))
         .route("/api/dashboards", get(api_dashboards))
         .route("/api/dashboards/{id}", get(api_dashboard))
         .route("/api/stats", get(api_stats))

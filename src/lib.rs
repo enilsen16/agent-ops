@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod convert;
 pub mod dashboard;
 pub mod delta;

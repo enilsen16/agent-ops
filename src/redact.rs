@@ -76,7 +76,7 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 )
             })?;
             let mut changed = false;
-            for key in ["input", "output", "text"] {
+            for key in ["input", "output", "text", "diff", "fileName"] {
                 if attrs[key].as_str().is_some_and(|s| clean(s) != s) {
                     attrs[key] = Value::String(MASK.into());
                     changed = true;
