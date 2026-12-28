@@ -106,6 +106,38 @@ impl Step {
             || lower.contains("jest")
     }
 
+    pub fn is_verification_command(&self) -> bool {
+        if self.is_test_command() {
+            return true;
+        }
+        if self.kind != "command_execution" {
+            return false;
+        }
+        let Some(cmd) = self.input.as_deref() else {
+            return false;
+        };
+        let lower = cmd.to_ascii_lowercase();
+        lower.contains("uv run")
+            || lower.contains("ruff check")
+            || lower.contains("golangci-lint")
+            || lower.contains("cargo check")
+            || lower.contains("cargo clippy")
+            || lower.contains("cargo build")
+            || lower.contains("go vet")
+            || lower.contains("go build")
+            || lower.contains("mypy")
+            || lower.contains("pyright")
+            || lower.contains("eslint")
+            || lower.contains("pnpm guard:")
+            || lower.contains("pnpm lint")
+            || lower.contains("pnpm typecheck")
+            || lower.contains("npm run lint")
+            || lower.contains("npm run typecheck")
+            || lower.contains("npm run build")
+            || lower.contains("tsc ")
+            || lower.ends_with("tsc")
+    }
+
     pub fn target_path(&self) -> Option<String> {
         if let Some(f) = &self.file_name {
             if !f.is_empty() && f != crate::redact::MASK {

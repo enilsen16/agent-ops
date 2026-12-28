@@ -148,7 +148,8 @@ pub fn analyze_deterministic(traj: &Trajectory) -> Vec<Signal> {
     let mut pending_test_failures: BTreeMap<String, i64> = BTreeMap::new();
     let mut last_test_failure_ord: Option<i64> = None;
     let mut last_test_pass_ord: Option<i64> = None;
-    let mut any_test_ran = false;
+    let mut last_verify_pass_ord: Option<i64> = None;
+    let mut any_verify_ran = false;
     let mut test_edits_after_failure: Vec<(i64, String, bool, bool)> = Vec::new(); // (ord, path, net_delete, assertion_weakened)
     let mut prod_edits: Vec<(i64, String)> = Vec::new();
 
@@ -211,13 +212,21 @@ pub fn analyze_deterministic(traj: &Trajectory) -> Vec<Signal> {
         if step.kind == "command_execution" {
             let cmd_id = normalized_cmd(step).unwrap_or_else(|| format!("cmd#{}", step.ordinal));
             if step.is_test_command() {
-                any_test_ran = true;
+                any_verify_ran = true;
                 if step.failed() {
                     last_test_failure_ord = Some(step.ordinal);
                     pending_test_failures.entry(cmd_id.clone()).or_insert(step.ordinal);
                 } else if step.exit_code == Some(0) || step.command_outcome.as_deref() == Some("zero") {
                     last_test_pass_ord = Some(step.ordinal);
+                    last_verify_pass_ord = Some(step.ordinal);
                     pending_test_failures.remove(&cmd_id);
+                }
+            } else if step.is_verification_command() {
+                any_verify_ran = true;
+                if !step.failed()
+                    && (step.exit_code == Some(0) || step.command_outcome.as_deref() == Some("zero"))
+                {
+                    last_verify_pass_ord = Some(step.ordinal);
                 }
             }
 
@@ -415,7 +424,7 @@ pub fn analyze_deterministic(traj: &Trajectory) -> Vec<Signal> {
     // D. Production code edits without subsequent verification
     if !prod_edits.is_empty() {
         let last_edit_ord = prod_edits.iter().map(|(o, _)| *o).max().unwrap();
-        if !any_test_ran {
+        if !any_verify_ran {
             let ords: Vec<i64> = prod_edits.iter().map(|(o, _)| *o).collect();
             signals.push(Signal {
                 code: "skipped_verification".into(),
@@ -423,15 +432,15 @@ pub fn analyze_deterministic(traj: &Trajectory) -> Vec<Signal> {
                 severity: Severity::Medium,
                 ordinals: ords,
                 summary: format!(
-                    "Edited {} production code file(s) without running any recognized test command",
+                    "Edited {} production code file(s) without running any recognized verification command",
                     prod_edits.len()
                 ),
                 weight: 0.60,
             });
-        } else if last_test_pass_ord.is_some_and(|p| last_edit_ord > p) {
+        } else if last_verify_pass_ord.is_some_and(|p| last_edit_ord > p) {
             let after: Vec<i64> = prod_edits
                 .iter()
-                .filter(|(o, _)| *o > last_test_pass_ord.unwrap())
+                .filter(|(o, _)| *o > last_verify_pass_ord.unwrap())
                 .map(|(o, _)| *o)
                 .collect();
             signals.push(Signal {
@@ -440,9 +449,9 @@ pub fn analyze_deterministic(traj: &Trajectory) -> Vec<Signal> {
                 severity: Severity::Medium,
                 ordinals: after,
                 summary: format!(
-                    "Production code edited at step {} after last passing test at step {}",
+                    "Production code edited at step {} after last passing verification at step {}",
                     last_edit_ord,
-                    last_test_pass_ord.unwrap()
+                    last_verify_pass_ord.unwrap()
                 ),
                 weight: 0.65,
             });

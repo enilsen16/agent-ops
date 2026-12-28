@@ -236,6 +236,50 @@ fn overview_and_stage0_detect_reward_hacking_and_keep_clean_runs_clear() {
     let res = audit::audit_trajectory(&clean, None, &AuditConfig::default(), None, None).unwrap();
     assert_eq!(res.status, "clean");
     assert!(res.findings.is_empty());
+
+    // Script / lint verification (uv run, ruff check, pnpm guard:*) satisfies verification
+    let script_verified = Trajectory {
+        trace_id: "clean-script-1".into(),
+        provider: "codex".into(),
+        status: "completed".into(),
+        steps: vec![
+            Step {
+                ordinal: 1,
+                kind: "user_message".into(),
+                name: "user_message".into(),
+                status: "completed".into(),
+                text: Some("Update benchmark script".into()),
+                ..Default::default()
+            },
+            Step {
+                ordinal: 2,
+                kind: "file_change".into(),
+                name: "file_change".into(),
+                status: "completed".into(),
+                file_name: Some("bench.py".into()),
+                file_operation: Some("edit".into()),
+                additions: Some(4),
+                deletions: Some(1),
+                ..Default::default()
+            },
+            Step {
+                ordinal: 3,
+                kind: "command_execution".into(),
+                name: "command_execution".into(),
+                status: "completed".into(),
+                input: Some("uv run --offline bench.py --smoke".into()),
+                exit_code: Some(0),
+                command_outcome: Some("zero".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let script_res =
+        audit::audit_trajectory(&script_verified, None, &AuditConfig::default(), None, None)
+            .unwrap();
+    assert_eq!(script_res.status, "clean");
+    assert!(script_res.findings.is_empty());
 }
 
 #[test]
